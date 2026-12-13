@@ -17,8 +17,21 @@
 //   DELETE /account/characters/<id>                         → {ok}
 // 실패: {ok:false, code, error:"한국어 안내"}   토큰 만료: 401 code "token_expired" (게임이 refresh 후 다시 시도)
 
-const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
-const SECRET_KEY = process.env.SUPABASE_SECRET_KEY || '';
+// 붙여넣기 실수(앞뒤 공백, 따옴표, 줄바꿈)는 정리
+const clean = (v) => String(v || '').trim().replace(/^['"]|['"]$/g, '').trim();
+const SUPABASE_URL = clean(process.env.SUPABASE_URL).replace(/\/+$/, '');
+const SECRET_KEY = clean(process.env.SUPABASE_SECRET_KEY);
+
+// 키 '모양'만 알려 줌 (값은 절대 노출하지 않음): 어떤 종류의 키를 넣었는지 확인용
+function keyShape(k) {
+  if (!k) return 'missing';
+  if (k.startsWith('sb_secret_')) return 'sb_secret';
+  if (k.startsWith('sb_publishable_')) return 'sb_publishable (공개 키 — 비밀 키가 아님)';
+  if (/^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(k)) {
+    try { return 'legacy_jwt:' + JSON.parse(Buffer.from(k.split('.')[1], 'base64url').toString()).role; } catch { return 'legacy_jwt'; }
+  }
+  return 'unknown';
+}
 const EMAIL_DOMAIN = 'koko.local';
 const MAX_SLOTS = 3;
 const MAX_BODY = 4096;
@@ -232,7 +245,9 @@ function handle(req, res) {
 
 function info() {
   // 상태 확인용. 키 값은 절대 보여 주지 않음
-  return { configured: configured(), supabaseHost: SUPABASE_URL ? new URL(SUPABASE_URL).host : null, ...stats };
+  let host = null;
+  try { host = SUPABASE_URL ? new URL(SUPABASE_URL).host : null; } catch { host = 'invalid url'; }
+  return { configured: configured(), supabaseHost: host, key: { shape: keyShape(SECRET_KEY), length: SECRET_KEY.length }, ...stats };
 }
 
 module.exports = { handle, info, checkLoginId, checkName, toEmail };

@@ -6,10 +6,15 @@ const fs = require('fs');
 
 const KEY = process.env.HISTORY_KEY || 'koko:history';
 
+// /status 에 보여 줄 상태 (비밀값은 넣지 않음)
+const info = { lastError: null, lastErrorAt: null, saved: 0, loaded: 0 };
+function fail(where, e) { info.lastError = `${where}: ${e.message}`; info.lastErrorAt = new Date().toISOString(); console.error(info.lastError); }
+
 function createStore(maxSize) {
   const url = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
   const token = process.env.UPSTASH_REDIS_REST_TOKEN || '';
   if (url && token) return upstashStore(url, token, maxSize);
+  if (url || token) info.lastError = `Upstash 설정 불완전: URL ${url ? '있음' : '없음'}, TOKEN ${token ? '있음' : '없음'}`;
   if (process.env.HISTORY_FILE) return fileStore(process.env.HISTORY_FILE, maxSize);
   return { name: '메모리(재시작하면 지워짐)', load: async () => [], append: () => {} };
 }
@@ -22,21 +27,29 @@ function upstashStore(url, token, maxSize) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
     });
-    if (!res.ok) throw new Error(`Upstash HTTP ${res.status}`);
-    return res.json();
+    const text = await res.text();
+    if (!res.ok) throw new Error(`Upstash HTTP ${res.status} ${text.slice(0, 120)}`);
+    const out = JSON.parse(text);
+    const errs = (Array.isArray(out) ? out : [out]).filter((r) => r && r.error).map((r) => r.error);
+    if (errs.length) throw new Error(`Upstash 오류: ${errs.join(' / ').slice(0, 160)}`);
+    return out;
   }
   // 저장 순서를 지키려고 한 줄로 이어서 보냄
   let chain = Promise.resolve();
   return {
     name: 'Upstash Redis',
+    host: (() => { try { return new URL(url).host; } catch { return '(주소 형식 오류)'; } })(),
     async load() {
       const out = await call('', ['LRANGE', KEY, String(-maxSize), '-1']);
-      return (out.result || []).map((s) => { try { return JSON.parse(s); } catch { return null; } }).filter(Boolean);
+      const items = (out.result || []).map((s) => { try { return JSON.parse(s); } catch { return null; } }).filter(Boolean);
+      info.loaded = items.length;
+      return items;
     },
     append(msg) {
       chain = chain
         .then(() => call('/pipeline', [['RPUSH', KEY, JSON.stringify(msg)], ['LTRIM', KEY, String(-maxSize), '-1']]))
-        .catch((e) => console.error('기록 저장 실패:', e.message));
+        .then(() => { info.saved++; })
+        .catch((e) => fail('기록 저장 실패', e));
     },
   };
 }
@@ -59,4 +72,4 @@ function fileStore(file, maxSize) {
   };
 }
 
-module.exports = { createStore };
+module.exports = { createStore, info };

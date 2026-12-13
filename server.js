@@ -25,7 +25,7 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const { WebSocketServer } = require('ws');
-const { createStore } = require('./history_store');
+const { createStore, info: storeInfo } = require('./history_store');
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_TEXT = 200;          // 메시지 최대 글자 수
@@ -47,6 +47,12 @@ function onHttp(req, res) {
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('ok');
+    return;
+  }
+  if (req.url === '/status') {
+    // 저장소 상태 확인용 (토큰 등 비밀값은 보여 주지 않음)
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ store: store.name, host: store.host || null, history: history.length, online: onlineCount(), ...storeInfo, uptimeSec: Math.round(process.uptime()) }, null, 2));
     return;
   }
   res.writeHead(404);
@@ -219,7 +225,7 @@ server.on('error', (e) => { console.error('서버 오류:', e.message); process.
 // 저장된 기록을 먼저 불러온 뒤 접속을 받음 (불러오기 실패해도 서버는 켜짐)
 store.load()
   .then((items) => { history.push(...items.slice(-HISTORY_SIZE)); })
-  .catch((e) => console.error('기록 불러오기 실패:', e.message))
+  .catch((e) => { storeInfo.lastError = `기록 불러오기 실패: ${e.message}`; storeInfo.lastErrorAt = new Date().toISOString(); console.error(storeInfo.lastError); })
   .finally(() => {
     server.listen(PORT, () => console.log(`Koko 채팅 서버 실행 중: ${useTls ? 'wss' : 'ws'}://0.0.0.0:${PORT} · 기록 ${history.length}개 (${store.name})`));
   });

@@ -29,6 +29,7 @@ const { WebSocketServer } = require('ws');
 const { createStore, info: storeInfo } = require('./history_store');
 const mod = require('./moderation');
 const { createRegistry, hashId } = require('./nick_registry');
+const account = require('./account');
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_TEXT = 200;          // 메시지 최대 글자 수
@@ -49,6 +50,8 @@ const nickInfo = { registered: null, taken: 0, replaced: 0, lastError: null };
 
 // ① HTTP(S) 서버 + 상태 확인 주소. WebSocket 은 같은 포트를 공유
 function onHttp(req, res) {
+  // 계정 / 캐릭터 API (account.js) — 게임은 Supabase 대신 여기로 요청
+  if (account.handle(req, res)) return;
   if (req.url === '/health' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('ok');
@@ -57,7 +60,7 @@ function onHttp(req, res) {
   if (req.url === '/status') {
     // 저장소 상태 확인용 (토큰 등 비밀값은 보여 주지 않음)
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ store: store.name, host: store.host || null, history: history.length, online: onlineCount(), ...storeInfo, moderation: { words: mod.wordCount(), ...mod.stats }, nicks: nickInfo, uptimeSec: Math.round(process.uptime()) }, null, 2));
+    res.end(JSON.stringify({ store: store.name, host: store.host || null, history: history.length, online: onlineCount(), ...storeInfo, moderation: { words: mod.wordCount(), ...mod.stats }, nicks: nickInfo, account: account.info(), uptimeSec: Math.round(process.uptime()) }, null, 2));
     return;
   }
   res.writeHead(404);

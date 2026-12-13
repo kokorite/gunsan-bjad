@@ -1,0 +1,238 @@
+// 계정 / 캐릭터 API (게임 → 이 서버 → Supabase)
+//
+// 게임은 Supabase 주소나 키를 모름. 이 서버만 Render 환경변수의 키를 씀:
+//   SUPABASE_URL         https://xxxx.supabase.co
+//   SUPABASE_SECRET_KEY  비밀 키 (절대 코드/깃허브/게임 파일에 넣지 않음)
+//
+// 아이디는 Supabase Auth 에 '아이디@koko.local' 이메일로 저장 (Confirm email 꺼 둠)
+// 캐릭터 요청은 플레이어의 로그인 토큰(access_token)으로 Supabase 에 보냄
+//   → 비밀 키가 있어도 RLS 가 그대로 적용되어 자기 캐릭터만 보고/만들고/지울 수 있음
+//
+// 주소 (JSON)
+//   POST   /account/signup      {loginId, password}         → {ok, user, session}
+//   POST   /account/login       {loginId, password}         → {ok, user, session}
+//   POST   /account/refresh     {refresh_token}             → {ok, session}
+//   GET    /account/characters  (Authorization: Bearer 토큰) → {ok, characters}
+//   POST   /account/characters  {slot, name, modelId}       → {ok, character}
+//   DELETE /account/characters/<id>                         → {ok}
+// 실패: {ok:false, code, error:"한국어 안내"}   토큰 만료: 401 code "token_expired" (게임이 refresh 후 다시 시도)
+
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SECRET_KEY = process.env.SUPABASE_SECRET_KEY || '';
+const EMAIL_DOMAIN = 'koko.local';
+const MAX_SLOTS = 3;
+const MAX_BODY = 4096;
+
+const stats = { signups: 0, logins: 0, failedLogins: 0, created: 0, deleted: 0, rateLimited: 0, lastError: null, lastErrorAt: null };
+
+function configured() {
+  return Boolean(SUPABASE_URL && SECRET_KEY);
+}
+
+// ── 입력 형식 (게임과 같은 규칙) ──
+function checkLoginId(id) {
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_]{4,20}$/.test(id)) return '아이디는 영문, 숫자, _ 로 4~20자입니다.';
+  return null;
+}
+function checkPassword(pw) {
+  if (typeof pw !== 'string' || pw.length < 6 || pw.length > 64) return '비밀번호는 6자 이상으로 입력하세요.';
+  return null;
+}
+function checkName(name) {
+  if (typeof name !== 'string' || name.length < 2 || name.length > 12) return '캐릭터 이름은 2~12자로 입력하세요.';
+  if (!/^[가-힣A-Za-z0-9_]+$/.test(name)) return '캐릭터 이름은 한글, 영문, 숫자, _ 만 쓸 수 있습니다. (띄어쓰기 불가)';
+  return null;
+}
+const toEmail = (loginId) => `${loginId.toLowerCase()}@${EMAIL_DOMAIN}`;
+const toLoginId = (email) => String(email || '').replace(new RegExp(`@${EMAIL_DOMAIN.replace('.', '\\.')}$`), '');
+
+// ── 로그인/가입 시도 제한 (IP 당 10분에 20번) ──
+const attempts = new Map();
+function rateLimited(ip) {
+  const now = Date.now();
+  const list = (attempts.get(ip) || []).filter((t) => now - t < 10 * 60 * 1000);
+  list.push(now);
+  attempts.set(ip, list);
+  if (attempts.size > 5000) attempts.clear();
+  return list.length > 20;
+}
+
+// ── Supabase 호출 ──
+async function supa(path, { method = 'GET', body, userToken, prefer } = {}) {
+  const headers = { apikey: SECRET_KEY, 'Content-Type': 'application/json' };
+  if (userToken) headers.Authorization = `Bearer ${userToken}`;	// RLS 는 이 사용자 기준
+  if (prefer) headers.Prefer = prefer;
+  const res = await fetch(`${SUPABASE_URL}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(10000) });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { json = { raw: text.slice(0, 200) }; }
+  return { status: res.status, json };
+}
+
+function sessionOf(j) {
+  return { access_token: j.access_token, refresh_token: j.refresh_token, expires_in: j.expires_in };
+}
+function userOf(u) {
+  return { id: u.id, loginId: toLoginId(u.email) };
+}
+function charOf(r) {
+  return { id: r.id, name: r.name, modelId: r.model_id, slot: r.slot, createdAt: r.created_at };
+}
+function isExpired(r) {
+  const m = JSON.stringify(r.json || '');
+  return r.status === 401 || /JWT expired|PGRST30[1-3]|bad_jwt|invalid JWT/i.test(m);
+}
+
+class ApiError extends Error {
+  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+}
+
+function noteError(where, r) {
+  stats.lastError = `${where}: ${r.status} ${JSON.stringify(r.json).slice(0, 160)}`;
+  stats.lastErrorAt = new Date().toISOString();
+  console.warn('[account]', stats.lastError);
+}
+
+// ── 각 기능 ──
+async function signup(body, ip) {
+  const e = checkLoginId(body.loginId) || checkPassword(body.password);
+  if (e) throw new ApiError(400, 'invalid', e);
+  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  const r = await supa('/auth/v1/signup', { method: 'POST', body: { email: toEmail(body.loginId), password: body.password } });
+  if (r.status >= 400) {
+    const code = r.json && (r.json.error_code || r.json.code);
+    if (code === 'user_already_exists' || /already registered/i.test(JSON.stringify(r.json))) throw new ApiError(409, 'id_taken', '이미 사용 중인 아이디입니다.');
+    if (code === 'weak_password') throw new ApiError(400, 'weak_password', '비밀번호가 너무 약합니다. 더 길게 만들어 주세요.');
+    if (r.status === 429) throw new ApiError(429, 'rate_limited', '가입 요청이 너무 많습니다. 잠시 후 다시 해 주세요.');
+    noteError('signup', r);
+    throw new ApiError(502, 'server', '가입에 실패했습니다. 잠시 후 다시 해 주세요.');
+  }
+  if (!r.json || !r.json.access_token) {
+    // Confirm email 이 켜져 있으면 토큰 없이 user 만 옴
+    noteError('signup(no session)', r);
+    throw new ApiError(502, 'confirm_on', '가입은 됐지만 바로 로그인할 수 없습니다. (Supabase 의 Confirm email 설정 확인 필요)');
+  }
+  stats.signups++;
+  return { user: userOf(r.json.user), session: sessionOf(r.json) };
+}
+
+async function login(body, ip) {
+  if (checkLoginId(body.loginId) || typeof body.password !== 'string' || !body.password) throw new ApiError(400, 'invalid', '아이디와 비밀번호를 입력하세요.');
+  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  const r = await supa('/auth/v1/token?grant_type=password', { method: 'POST', body: { email: toEmail(body.loginId), password: body.password } });
+  if (r.status >= 400) {
+    if (r.status === 400) { stats.failedLogins++; throw new ApiError(401, 'bad_credentials', '아이디 또는 비밀번호가 맞지 않습니다.'); }
+    if (r.status === 429) throw new ApiError(429, 'rate_limited', '로그인 요청이 너무 많습니다. 잠시 후 다시 해 주세요.');
+    noteError('login', r);
+    throw new ApiError(502, 'server', '로그인에 실패했습니다. 잠시 후 다시 해 주세요.');
+  }
+  stats.logins++;
+  return { user: userOf(r.json.user), session: sessionOf(r.json) };
+}
+
+async function refresh(body) {
+  if (typeof body.refresh_token !== 'string' || !body.refresh_token) throw new ApiError(400, 'invalid', 'refresh_token 이 없습니다.');
+  const r = await supa('/auth/v1/token?grant_type=refresh_token', { method: 'POST', body: { refresh_token: body.refresh_token } });
+  if (r.status >= 400) throw new ApiError(401, 'session_expired', '로그인이 만료되었습니다. 다시 로그인해 주세요.');
+  return { user: userOf(r.json.user), session: sessionOf(r.json) };
+}
+
+async function listCharacters(token) {
+  const r = await supa('/rest/v1/characters?select=id,name,model_id,slot,created_at&order=slot.asc', { userToken: token });
+  if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
+  if (r.status >= 400) { noteError('list', r); throw new ApiError(502, 'server', '캐릭터 목록을 불러오지 못했습니다.'); }
+  return { characters: (r.json || []).map(charOf) };
+}
+
+async function createCharacter(token, body) {
+  const slot = Number(body.slot);
+  if (!Number.isInteger(slot) || slot < 0 || slot >= MAX_SLOTS) throw new ApiError(400, 'invalid', '슬롯 번호가 잘못되었습니다.');
+  const e = checkName(body.name);
+  if (e) throw new ApiError(400, 'invalid', e);
+  if (typeof body.modelId !== 'string' || !/^[a-z0-9_]{1,40}$/.test(body.modelId)) throw new ApiError(400, 'invalid', '모델을 골라 주세요.');
+  // user_id 는 보내지 않음 → 테이블 기본값 auth.uid() (남의 계정으로 만들 수 없음)
+  const r = await supa('/rest/v1/characters', { method: 'POST', userToken: token, prefer: 'return=representation', body: { slot, name: body.name, model_id: body.modelId } });
+  if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
+  if (r.status >= 400) {
+    const msg = JSON.stringify(r.json || '');
+    if (r.json && r.json.code === '23505') {
+      if (/name/i.test(msg)) throw new ApiError(409, 'name_taken', '이미 사용 중인 캐릭터 이름입니다.');
+      throw new ApiError(409, 'slot_taken', '이미 캐릭터가 있는 슬롯입니다.');
+    }
+    noteError('create', r);
+    throw new ApiError(502, 'server', '캐릭터를 만들지 못했습니다.');
+  }
+  stats.created++;
+  return { character: charOf(r.json[0]) };
+}
+
+async function deleteCharacter(token, id) {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(400, 'invalid', '캐릭터 ID 가 잘못되었습니다.');
+  const r = await supa(`/rest/v1/characters?id=eq.${id}`, { method: 'DELETE', userToken: token, prefer: 'return=representation' });
+  if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
+  if (r.status >= 400) { noteError('delete', r); throw new ApiError(502, 'server', '캐릭터를 삭제하지 못했습니다.'); }
+  if (!Array.isArray(r.json) || r.json.length === 0) throw new ApiError(404, 'not_found', '캐릭터를 찾을 수 없습니다.');
+  stats.deleted++;
+  return {};
+}
+
+// ── HTTP 연결 ──
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new ApiError(413, 'too_large', '요청이 너무 큽니다.')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new ApiError(400, 'invalid', 'JSON 형식이 잘못되었습니다.')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function reply(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+
+/** /account/ 으로 시작하는 요청이면 처리하고 true */
+function handle(req, res) {
+  const url = (req.url || '').split('?')[0];
+  if (!url.startsWith('/account/')) return false;
+  (async () => {
+    if (!configured()) throw new ApiError(503, 'not_configured', '계정 서버가 아직 설정되지 않았습니다.');
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const auth = String(req.headers.authorization || '');
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    const needToken = () => { if (!token) throw new ApiError(401, 'no_token', '로그인이 필요합니다.'); return token; };
+
+    if (req.method === 'POST' && url === '/account/signup') return signup(await readBody(req), ip);
+    if (req.method === 'POST' && url === '/account/login') return login(await readBody(req), ip);
+    if (req.method === 'POST' && url === '/account/refresh') return refresh(await readBody(req));
+    if (req.method === 'GET' && url === '/account/characters') return listCharacters(needToken());
+    if (req.method === 'POST' && url === '/account/characters') return createCharacter(needToken(), await readBody(req));
+    const m = url.match(/^\/account\/characters\/([^/]+)$/);
+    if (req.method === 'DELETE' && m) return deleteCharacter(needToken(), m[1]);
+    throw new ApiError(404, 'not_found', '없는 주소입니다.');
+  })().then(
+    (data) => reply(res, 200, { ok: true, ...data }),
+    (err) => {
+      if (err instanceof ApiError) return reply(res, err.status, { ok: false, code: err.code, error: err.message });
+      stats.lastError = `exception: ${err && err.message}`;
+      stats.lastErrorAt = new Date().toISOString();
+      console.warn('[account]', stats.lastError);
+      reply(res, 502, { ok: false, code: 'server', error: '계정 서버에 연결하지 못했습니다. 잠시 후 다시 해 주세요.' });
+    });
+  return true;
+}
+
+function info() {
+  // 상태 확인용. 키 값은 절대 보여 주지 않음
+  return { configured: configured(), supabaseHost: SUPABASE_URL ? new URL(SUPABASE_URL).host : null, ...stats };
+}
+
+module.exports = { handle, info, checkLoginId, checkName, toEmail };

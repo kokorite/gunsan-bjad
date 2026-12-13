@@ -70,3 +70,11 @@
 - 같은 PC가 다시 접속하면(게임 재시작·튕김) 남아 있던 이전 연결을 끊고 이름을 그대로 넘겨받습니다.
 - ID를 보내지 않는 예전 게임 빌드와 테스트 봇은 손님으로 취급합니다. 주인 없는 이름만 쓸 수 있고, 등록되지 않습니다.
 - `/status`의 `nicks`에서 등록된 이름 수와 거절/넘겨받기 횟수를 볼 수 있습니다.
+
+## 계정 / 캐릭터 API (account.js, 2026-12-14)
+게임은 Supabase 에 직접 붙지 않고 이 서버의 `/account/...` 주소를 부릅니다.
+- Render 환경변수: `SUPABASE_URL`, `SUPABASE_SECRET_KEY` (비밀 키는 Render 에만. 코드/깃허브/게임 파일에 넣지 않음)
+- 아이디는 Supabase Auth 에 `아이디@koko.local` 이메일로 저장 (Supabase 의 Confirm email 은 꺼 둠)
+- 캐릭터 요청은 플레이어 로그인 토큰으로 보내므로 RLS 가 적용됨 → 자기 캐릭터만
+- 테이블: `supabase_schema.sql` 을 Supabase SQL Editor 에 붙여넣고 실행
+- 상태 확인: `/status` 의 `account` (configured, 가입/로그인 수, 마지막 오류)

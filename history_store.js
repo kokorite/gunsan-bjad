@@ -22,7 +22,7 @@ function createStore(maxSize, resetId) {
   if (url && token) return upstashStore(url, token, maxSize, resetId);
   if (url || token) info.lastError = `Upstash 설정 불완전: URL ${url ? '있음' : '없음'}, TOKEN ${token ? '있음' : '없음'}`;
   if (process.env.HISTORY_FILE) return fileStore(process.env.HISTORY_FILE, maxSize, resetId);
-  return { name: '메모리(재시작하면 지워짐)', load: async () => [], append: () => {} };
+  return { name: '메모리(재시작하면 지워짐)', load: async () => [], append: () => {}, kv: memoryKv() };
 }
 
 function upstashStore(url, token, maxSize, resetId) {
@@ -42,8 +42,17 @@ function upstashStore(url, token, maxSize, resetId) {
   }
   // 저장 순서를 지키려고 한 줄로 이어서 보냄
   let chain = Promise.resolve();
+  const r = async (...cmd) => (await call('', cmd)).result;
   return {
     name: 'Upstash Redis',
+    // 닉네임 주인 기록용 해시 (nick_registry.js)
+    kv: {
+      hget: (h, f) => r('HGET', h, f),
+      hsetnx: async (h, f, v) => Number(await r('HSETNX', h, f, v)) === 1,
+      hset: (h, f, v) => r('HSET', h, f, v),
+      hdel: (h, f) => r('HDEL', h, f),
+      hlen: async (h) => Number(await r('HLEN', h)),
+    },
     host: (() => { try { return new URL(url).host; } catch { return '(주소 형식 오류)'; } })(),
     async load() {
       if (resetId) {
@@ -75,6 +84,7 @@ function fileStore(file, maxSize, resetId) {
   let timer = null;
   return {
     name: `파일(${file})`,
+    kv: memoryKv(),
     async load() {
       let cur = null;
       try { cur = fs.readFileSync(file + '.reset', 'utf8').trim(); } catch {}
@@ -92,6 +102,19 @@ function fileStore(file, maxSize, resetId) {
       clearTimeout(timer);   // 몰아서 0.5초 뒤 한 번에 저장
       timer = setTimeout(() => fs.writeFile(file, JSON.stringify(items), (e) => e && console.error('기록 저장 실패:', e.message)), 500);
     },
+  };
+}
+
+/** 메모리 해시 (Upstash 없이 실행할 때. 재시작하면 지워짐) */
+function memoryKv() {
+  const m = new Map();
+  const h = (k) => { if (!m.has(k)) m.set(k, new Map()); return m.get(k); };
+  return {
+    hget: async (k, f) => h(k).get(f) ?? null,
+    hsetnx: async (k, f, v) => { if (h(k).has(f)) return false; h(k).set(f, v); return true; },
+    hset: async (k, f, v) => { h(k).set(f, v); },
+    hdel: async (k, f) => { h(k).delete(f); },
+    hlen: async (k) => h(k).size,
   };
 }
 

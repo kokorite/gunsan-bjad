@@ -7,10 +7,10 @@
 //
 // 프로토콜 (모두 JSON 텍스트 1줄)
 //   클라이언트 → 서버
-//     {"type":"hello","nick":"코코"}                 접속 직후 1회. 닉네임 등록
+//     {"type":"hello","nick":"코코","id":"PC별 비밀ID"}  접속 직후 1회. 닉네임 등록 (id 가 있으면 닉네임 주인 확인, nick_registry.js)
 //     {"type":"chat","text":"안녕"}                  전체 채팅
 //     {"type":"whisper","to":"친구","text":"안녕"}    귓속말 (보낸 사람과 받는 사람에게만 전달)
-//     {"type":"nick","nick":"새이름"}                 닉네임 변경
+//     {"type":"nick","nick":"새이름","id":"..."}       닉네임 변경
 //     {"type":"who"}                                 접속자 목록 요청
 //   서버 → 클라이언트
 //     {"type":"welcome","nick":"코코","online":3,"history":[...]}   등록 완료 + 최근 메시지
@@ -28,6 +28,7 @@ const https = require('https');
 const { WebSocketServer } = require('ws');
 const { createStore, info: storeInfo } = require('./history_store');
 const mod = require('./moderation');
+const { createRegistry, hashId } = require('./nick_registry');
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_TEXT = 200;          // 메시지 최대 글자 수
@@ -42,6 +43,9 @@ const HISTORY_RESET_ID = '2026-12-13-테스트기록정리';
 const history = [];
 // 기록 저장소 (Upstash Redis / 파일 / 메모리). 서버가 다시 켜지면 여기서 최근 기록을 불러옴
 const store = createStore(HISTORY_SIZE, HISTORY_RESET_ID);
+// 닉네임 주인 기록 (같은 저장소 사용)
+const registry = createRegistry(store.kv);
+const nickInfo = { registered: null, taken: 0, replaced: 0, lastError: null };
 
 // ① HTTP(S) 서버 + 상태 확인 주소. WebSocket 은 같은 포트를 공유
 function onHttp(req, res) {
@@ -53,7 +57,7 @@ function onHttp(req, res) {
   if (req.url === '/status') {
     // 저장소 상태 확인용 (토큰 등 비밀값은 보여 주지 않음)
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ store: store.name, host: store.host || null, history: history.length, online: onlineCount(), ...storeInfo, moderation: { words: mod.wordCount(), ...mod.stats }, uptimeSec: Math.round(process.uptime()) }, null, 2));
+    res.end(JSON.stringify({ store: store.name, host: store.host || null, history: history.length, online: onlineCount(), ...storeInfo, moderation: { words: mod.wordCount(), ...mod.stats }, nicks: nickInfo, uptimeSec: Math.round(process.uptime()) }, null, 2));
     return;
   }
   res.writeHead(404);
@@ -99,6 +103,45 @@ function uniqueNick(wanted, self) {
     if (!taken.has(cand.toLowerCase())) return cand;
   }
   return base + now() % 1000;
+}
+
+function refreshNickCount() { registry.count().then((n) => { nickInfo.registered = n; }).catch(() => {}); }
+
+/** 손님용 임시 닉네임 (주인 있는 이름·접속 중인 이름 피함) */
+async function guestNick(self) {
+  for (let i = 0; i < 20; i++) {
+    const cand = `플레이어${1000 + Math.floor(Math.random() * 9000)}`;
+    if (!findByNick(cand) && !(await registry.ownerOf(cand))) return cand;
+  }
+  return uniqueNick('플레이어' + (now() % 100000), self);
+}
+
+/**
+ * 닉네임 정하기 (주인 확인 포함)
+ * @returns {Promise<{nick:string, note:string|null, taken:boolean}>}
+ */
+async function assignNick(ws, wanted) {
+  const base = filterBad(clean(wanted, MAX_NICK).replace(/\s+/g, '_'));   // 귓속말 명령을 위해 공백 금지
+  if (!base || base.replace(/\*/g, '') === '') return { nick: await guestNick(ws), note: null, taken: false };
+  let status;
+  try { status = await registry.claim(base, ws.idHash); }
+  catch (e) { nickInfo.lastError = e.message; console.error('닉네임 확인 실패:', e.message); return { nick: uniqueNick(base, ws), note: null, taken: false }; }
+  refreshNickCount();
+  if (status === 'taken') {
+    nickInfo.taken++;
+    return { nick: await guestNick(ws), note: `'${base}' 닉네임은 다른 사람이 쓰고 있어서 임시 닉네임으로 접속했습니다. (/nick 으로 다른 이름 정하기)`, taken: true };
+  }
+  const live = findByNick(base);
+  if (live && live !== ws && ws.idHash && live.idHash === ws.idHash) {
+    // 같은 PC 의 이전 연결(게임 재시작·튕김 후 남은 것) → 끊고 이름을 넘겨받음
+    nickInfo.replaced++;
+    send(live, { type: 'error', text: '다른 곳에서 같은 닉네임으로 접속해 이 연결을 끊습니다.' });
+    live.replaced = true;
+    live.nick = null;
+    live.terminate();
+    return { nick: base, note: null, taken: false };
+  }
+  return { nick: uniqueNick(base, ws), note: null, taken: false };
 }
 
 function send(ws, obj) {
@@ -148,21 +191,39 @@ wss.on('connection', (ws, req) => {
 
     switch (msg.type) {
       case 'hello': {
-        if (ws.nick) return;   // 이미 등록됨
-        ws.nick = uniqueNick(msg.nick, ws);
-        send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history });
-        system(`${ws.nick} 님이 접속했습니다.`);
+        if (ws.nick || ws.helloPending) return;   // 이미 등록됨 / 처리 중
+        ws.helloPending = true;
+        ws.idHash = hashId(msg.id);
+        assignNick(ws, msg.nick).then(({ nick, note }) => {
+          ws.helloPending = false;
+          if (ws.readyState !== ws.OPEN) return;
+          ws.nick = nick;
+          send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history });
+          if (note) send(ws, { type: 'error', text: note });
+          system(`${ws.nick} 님이 접속했습니다.`);
+        });
         break;
       }
       case 'nick': {
-        const old = ws.nick;
         const nr = mod.checkNick(ws);
         if (!nr.ok) return send(ws, { type: 'error', text: nr.reason });
-        ws.nick = uniqueNick(msg.nick, ws);
-        if (old !== ws.nick) {
-          send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history: [] });
-          system(`${old} 님이 닉네임을 ${ws.nick}(으)로 바꿨습니다.`);
+        if (msg.id && !ws.idHash) ws.idHash = hashId(msg.id);
+        const wanted = filterBad(clean(msg.nick, MAX_NICK).replace(/\s+/g, '_'));
+        if (!wanted || wanted.toLowerCase() === ws.nick.toLowerCase()) {
+          return send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history: [] });
         }
+        registry.claim(wanted, ws.idHash).then((status) => {
+          if (ws.readyState !== ws.OPEN || !ws.nick) return;
+          if (status === 'taken') {
+            nickInfo.taken++;
+            return send(ws, { type: 'error', text: `'${wanted}' 닉네임은 다른 사람이 쓰고 있습니다. 다른 이름을 골라 주세요.` });
+          }
+          refreshNickCount();
+          const old = ws.nick;
+          ws.nick = uniqueNick(wanted, ws);
+          send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history: [] });
+          if (old !== ws.nick) system(`${old} 님이 닉네임을 ${ws.nick}(으)로 바꿨습니다.`);
+        }).catch((e) => { nickInfo.lastError = e.message; send(ws, { type: 'error', text: '닉네임 확인에 실패했습니다. 잠시 후 다시 시도하세요.' }); });
         break;
       }
       case 'chat': {
@@ -198,7 +259,7 @@ wss.on('connection', (ws, req) => {
   });
 
   ws.on('close', () => {
-    if (ws.nick) {
+    if (ws.nick && !ws.replaced) {
       const nick = ws.nick;
       ws.nick = null;
       system(`${nick} 님이 나갔습니다.`);
@@ -221,6 +282,7 @@ server.on('error', (e) => { console.error('서버 오류:', e.message); process.
 store.load()
   .then((items) => { history.push(...items.slice(-HISTORY_SIZE)); })
   .catch((e) => { storeInfo.lastError = `기록 불러오기 실패: ${e.message}`; storeInfo.lastErrorAt = new Date().toISOString(); console.error(storeInfo.lastError); })
+  .then(() => registry.count().then((n) => { nickInfo.registered = n; }).catch(() => {}))
   .finally(() => {
     server.listen(PORT, () => console.log(`Koko 채팅 서버 실행 중: ${useTls ? 'wss' : 'ws'}://0.0.0.0:${PORT} · 기록 ${history.length}개 (${store.name})`));
   });

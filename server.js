@@ -37,7 +37,7 @@ const HISTORY_SIZE = 50;       // 새 접속자에게 보여줄 최근 메시지
 const HEARTBEAT_MS = 30000;    // 끊긴 연결 정리 주기
 // 기록 초기화 번호: 이 값을 다른 문자열로 바꿔 배포하면, 서버가 켜질 때 저장된 채팅 기록을 한 번 모두 지움
 //   (예: 테스트 메시지 정리). 같은 값으로 다시 켜지면 아무것도 지우지 않음
-const HISTORY_RESET_ID = '2026-12-13-테스트기록정리';
+const HISTORY_RESET_ID = '2026-12-14-테스트기록정리2';
 
 
 const history = [];

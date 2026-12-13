@@ -11,7 +11,8 @@
 // 주소 (JSON)
 //   POST   /account/signup      {loginId, password}         → {ok, user, session}
 //   POST   /account/login       {loginId, password}         → {ok, user, session}
-//   POST   /account/refresh     {refresh_token}             → {ok, session}
+//   POST   /account/refresh     {refresh_token}             → {ok, user, session}  (게임을 다시 켰을 때 로그인 유지)
+//   POST   /account/logout      (Authorization: Bearer 토큰) → {ok}   이 기기의 세션(refresh 토큰) 무효화
 //   GET    /account/characters  (Authorization: Bearer 토큰) → {ok, characters}
 //   POST   /account/characters  {slot, name, modelId}       → {ok, character}
 //   DELETE /account/characters/<id>                         → {ok}
@@ -150,6 +151,14 @@ async function refresh(body) {
   return { user: userOf(r.json.user), session: sessionOf(r.json) };
 }
 
+async function logout(token) {
+  // scope=local: 이 기기 세션만 끝냄 (다른 PC 의 로그인은 유지)
+  const r = await supa('/auth/v1/logout?scope=local', { method: 'POST', userToken: token });
+  if (r.status >= 400 && r.status !== 401 && r.status !== 403) noteError('logout', r);
+  stats.logouts = (stats.logouts || 0) + 1;
+  return {};
+}
+
 async function listCharacters(token) {
   const r = await supa('/rest/v1/characters?select=id,name,model_id,slot,created_at&order=slot.asc', { userToken: token });
   if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
@@ -226,6 +235,7 @@ function handle(req, res) {
     if (req.method === 'POST' && url === '/account/signup') return signup(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/login') return login(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/refresh') return refresh(await readBody(req));
+    if (req.method === 'POST' && url === '/account/logout') return logout(needToken());
     if (req.method === 'GET' && url === '/account/characters') return listCharacters(needToken());
     if (req.method === 'POST' && url === '/account/characters') return createCharacter(needToken(), await readBody(req));
     const m = url.match(/^\/account\/characters\/([^/]+)$/);

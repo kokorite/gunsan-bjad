@@ -7,10 +7,12 @@
 //
 // 프로토콜 (모두 JSON 텍스트 1줄)
 //   클라이언트 → 서버
-//     {"type":"hello","nick":"코코","id":"PC별 비밀ID"}  접속 직후 1회. 닉네임 등록 (id 가 있으면 닉네임 주인 확인, nick_registry.js)
+//     {"type":"hello","nick":"코코","id":"PC별 비밀ID","token":"로그인 토큰"}  접속 직후 1회. 닉네임 등록
+//         id 가 있으면 닉네임 주인 확인 (nick_registry.js)
+//         캐릭터 이름과 같은 닉네임은 token(계정 로그인 access_token)의 주인이 그 캐릭터를 가진 경우에만 사용 가능 (account.js)
 //     {"type":"chat","text":"안녕"}                  전체 채팅
 //     {"type":"whisper","to":"친구","text":"안녕"}    귓속말 (보낸 사람과 받는 사람에게만 전달)
-//     {"type":"nick","nick":"새이름","id":"..."}       닉네임 변경
+//     {"type":"nick","nick":"새이름","id":"...","token":"..."}       닉네임 변경 (규칙은 hello 와 같음)
 //     {"type":"who"}                                 접속자 목록 요청
 //   서버 → 클라이언트
 //     {"type":"welcome","nick":"코코","online":3,"history":[...]}   등록 완료 + 최근 메시지
@@ -120,12 +122,62 @@ async function guestNick(self) {
 }
 
 /**
+ * 캐릭터 이름 확인: 'normal'(캐릭터 이름 아님) / 'owner'(이 계정의 캐릭터) / 'denied'(다른 계정의 캐릭터)
+ * Supabase 오류면 'normal' (채팅이 멈추지 않게. /status 의 nicks.lastError 에 남김)
+ */
+async function characterGate(ws, nick, token) {
+  try {
+    const c = await account.checkCharacterNick(nick, token);
+    if (!c.character) return 'normal';
+    if (c.verified) { ws.accountUserId = c.userId; return 'owner'; }
+    return 'denied';
+  } catch (e) {
+    nickInfo.lastError = 'character check: ' + e.message;
+    console.error('캐릭터 이름 확인 실패:', e.message);
+    return 'normal';
+  }
+}
+
+/** 캐릭터 주인이 접속하면, 그 이름을 쓰던 다른 연결을 정리 (같은 계정/PC 의 예전 연결은 끊고, 남이면 임시 이름으로) */
+async function takeOverNick(ws, nick) {
+  if (ws.idHash) await registry.force(nick, ws.idHash).catch((e) => { nickInfo.lastError = e.message; });
+  const live = findByNick(nick);
+  if (!live || live === ws) return;
+  if ((live.accountUserId && live.accountUserId === ws.accountUserId) || (ws.idHash && live.idHash === ws.idHash)) {
+    nickInfo.replaced++;
+    send(live, { type: 'error', text: '다른 곳에서 같은 닉네임으로 접속해 이 연결을 끊습니다.' });
+    live.replaced = true;
+    live.nick = null;
+    live.terminate();
+    return;
+  }
+  const old = live.nick;
+  live.nick = await guestNick(live);
+  nickInfo.evicted = (nickInfo.evicted || 0) + 1;
+  send(live, { type: 'welcome', nick: live.nick, online: onlineCount(), history: [] });
+  send(live, { type: 'error', text: `'${old}' 은(는) 다른 계정의 캐릭터 이름이라 닉네임을 ${live.nick}(으)로 바꿨습니다.` });
+  system(`${old} 님의 닉네임이 ${live.nick}(으)로 바뀌었습니다.`);
+}
+
+const characterTakenNote = (name) => `'${name}' 은(는) 다른 계정의 캐릭터 이름이라 쓸 수 없습니다. 그 캐릭터로 로그인해야 쓸 수 있습니다.`;
+
+/**
  * 닉네임 정하기 (주인 확인 포함)
  * @returns {Promise<{nick:string, note:string|null, taken:boolean}>}
  */
-async function assignNick(ws, wanted) {
+async function assignNick(ws, wanted, token) {
   const base = filterBad(clean(wanted, MAX_NICK).replace(/\s+/g, '_'));   // 귓속말 명령을 위해 공백 금지
   if (!base || base.replace(/\*/g, '') === '') return { nick: await guestNick(ws), note: null, taken: false };
+  const gate = await characterGate(ws, base, token);
+  if (gate === 'denied') {
+    nickInfo.taken++;
+    return { nick: await guestNick(ws), note: characterTakenNote(base) + ' (임시 닉네임으로 접속했습니다)', taken: true };
+  }
+  if (gate === 'owner') {
+    await takeOverNick(ws, base);
+    refreshNickCount();
+    return { nick: base, note: null, taken: false };
+  }
   let status;
   try { status = await registry.claim(base, ws.idHash); }
   catch (e) { nickInfo.lastError = e.message; console.error('닉네임 확인 실패:', e.message); return { nick: uniqueNick(base, ws), note: null, taken: false }; }
@@ -197,7 +249,7 @@ wss.on('connection', (ws, req) => {
         if (ws.nick || ws.helloPending) return;   // 이미 등록됨 / 처리 중
         ws.helloPending = true;
         ws.idHash = hashId(msg.id);
-        assignNick(ws, msg.nick).then(({ nick, note }) => {
+        assignNick(ws, msg.nick, msg.token).then(({ nick, note }) => {
           ws.helloPending = false;
           if (ws.readyState !== ws.OPEN) return;
           ws.nick = nick;
@@ -215,8 +267,16 @@ wss.on('connection', (ws, req) => {
         if (!wanted || wanted.toLowerCase() === ws.nick.toLowerCase()) {
           return send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history: [] });
         }
-        registry.claim(wanted, ws.idHash).then((status) => {
+        characterGate(ws, wanted, msg.token).then(async (gate) => {
+          if (gate === 'denied') return 'denied';
+          if (gate === 'owner') { await takeOverNick(ws, wanted); return 'own'; }
+          return registry.claim(wanted, ws.idHash);
+        }).then((status) => {
           if (ws.readyState !== ws.OPEN || !ws.nick) return;
+          if (status === 'denied') {
+            nickInfo.taken++;
+            return send(ws, { type: 'error', text: characterTakenNote(wanted) });
+          }
           if (status === 'taken') {
             nickInfo.taken++;
             return send(ws, { type: 'error', text: `'${wanted}' 닉네임은 다른 사람이 쓰고 있습니다. 다른 이름을 골라 주세요.` });

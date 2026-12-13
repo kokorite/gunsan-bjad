@@ -253,6 +253,42 @@ function handle(req, res) {
   return true;
 }
 
+// ── 채팅 닉네임 주인 확인 (server.js 에서 사용) ──
+// 캐릭터 이름과 같은 닉네임은 그 캐릭터를 가진 계정만 쓸 수 있음.
+// - 이름 주인 찾기: 비밀 키(서버 전용, RLS 우회)로 characters 를 이름으로 조회 → user_id
+// - 접속한 사람 확인: 게임이 보낸 로그인 토큰(access_token)으로 /auth/v1/user → user id
+const tokenCache = new Map();	// 토큰 → { id, until }  (같은 토큰을 5분 동안 다시 묻지 않음)
+async function userIdOfToken(token) {
+  if (typeof token !== 'string' || token.length < 20 || token.length > 4096) return null;
+  const hit = tokenCache.get(token);
+  if (hit && hit.until > Date.now()) return hit.id;
+  const r = await supa('/auth/v1/user', { userToken: token });
+  if (r.status === 401 || r.status === 403) return null;	// 만료·가짜 토큰
+  if (r.status >= 400 || !r.json || !r.json.id) throw new Error(`auth user ${r.status}`);
+  if (tokenCache.size > 500) tokenCache.clear();
+  tokenCache.set(token, { id: r.json.id, until: Date.now() + 5 * 60 * 1000 });
+  return r.json.id;
+}
+
+/**
+ * @returns {Promise<{character:boolean, verified?:boolean, userId?:string|null}>}
+ *   character=false: 캐릭터 이름이 아님(일반 닉네임 규칙)  / verified: 토큰 주인이 그 캐릭터 주인
+ *   Supabase 오류면 throw (호출한 쪽이 일반 규칙으로 처리)
+ */
+async function checkCharacterNick(nick, token) {
+  if (!configured() || checkName(nick)) return { character: false };	// 캐릭터 이름 규칙에 안 맞으면 캐릭터일 수 없음
+  const pattern = nick.replace(/[\\%_]/g, (c) => '\\' + c);	// ilike 와일드카드 이스케이프 (대소문자만 무시하고 정확히 일치)
+  const r = await supa(`/rest/v1/characters?select=user_id,name&name=ilike.${encodeURIComponent(pattern)}&limit=5`);
+  if (r.status >= 400 || !Array.isArray(r.json)) throw new Error(`characters ${r.status}`);
+  const row = r.json.find((x) => String(x.name).toLowerCase() === nick.toLowerCase());
+  if (!row) return { character: false };
+  const userId = token ? await userIdOfToken(token) : null;
+  stats.nickChecks = (stats.nickChecks || 0) + 1;
+  const verified = !!userId && userId === row.user_id;
+  if (!verified) stats.nickRejected = (stats.nickRejected || 0) + 1;
+  return { character: true, verified, userId };
+}
+
 function info() {
   // 상태 확인용. 키 값은 절대 보여 주지 않음
   let host = null;
@@ -260,4 +296,4 @@ function info() {
   return { configured: configured(), supabaseHost: host, key: { shape: keyShape(SECRET_KEY), length: SECRET_KEY.length }, ...stats };
 }
 
-module.exports = { handle, info, checkLoginId, checkName, toEmail };
+module.exports = { handle, info, checkLoginId, checkName, toEmail, checkCharacterNick };

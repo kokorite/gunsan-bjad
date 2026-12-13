@@ -25,6 +25,15 @@
 2. Render → New → Blueprint → 저장소 선택 (render.yaml 자동 인식)
 3. 배포가 끝나면 주소가 `https://koko-chat-xxxx.onrender.com` 형태로 나옴 → 게임 주소는 `wss://koko-chat-xxxx.onrender.com`
 
+## 채팅 기록 영구 저장 (Upstash Redis, 무료)
+서버가 재시작하거나 잠들었다 깨어나도 최근 50개 기록이 남습니다.
+1. https://upstash.com 가입 → Redis → Create Database (이름 아무거나, 지역 가까운 곳, Free)
+2. 만든 DB 화면의 **REST API** 부분에서 `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` 두 값 복사
+3. Render → koko-chat → **Environment** → 두 값을 같은 이름으로 추가 → Save (자동 재배포)
+4. Render Logs 에 `기록 N개 (Upstash Redis)` 가 보이면 성공
+
+토큰은 비밀번호와 같으니 저장소(GitHub)에 넣지 마세요. 로컬 테스트는 `HISTORY_FILE=history.json node server.js` 로 파일에 저장할 수 있습니다.
+
 ## 게임에서 서버 주소 바꾸기
 - `Config/DefaultGame.ini` 의 `[/Script/Test58MCP.KokoChatSubsystem]` → `ServerUrl=wss:koko-chat-xxxx.onrender.com`
   (ini 는 `//` 를 주석으로 처리하므로 `wss:` 뒤에 `//` 없이 적음. 게임이 `wss://` 로 고쳐 줌)

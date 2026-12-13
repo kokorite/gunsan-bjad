@@ -1,3 +1,5 @@
 node_modules/
 certs/
 *.pem
+history.json
+.env

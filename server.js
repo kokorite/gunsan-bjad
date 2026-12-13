@@ -25,6 +25,7 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const { WebSocketServer } = require('ws');
+const { createStore } = require('./history_store');
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_TEXT = 200;          // 메시지 최대 글자 수
@@ -38,6 +39,8 @@ const HEARTBEAT_MS = 30000;    // 끊긴 연결 정리 주기
 const BAD_WORDS = ['씨발', '시발', 'ㅅㅂ', '병신', 'ㅂㅅ', '개새끼', '좆', 'fuck', 'shit'];
 
 const history = [];
+// 기록 저장소 (Upstash Redis / 파일 / 메모리). 서버가 다시 켜지면 여기서 최근 기록을 불러옴
+const store = createStore(HISTORY_SIZE);
 
 // ① HTTP(S) 서버 + 상태 확인 주소. WebSocket 은 같은 포트를 공유
 function onHttp(req, res) {
@@ -108,6 +111,7 @@ function broadcast(obj) {
 function pushHistory(msg) {
   history.push(msg);
   if (history.length > HISTORY_SIZE) history.shift();
+  store.append(msg);
 }
 
 function system(text) {
@@ -212,4 +216,10 @@ const heartbeat = setInterval(() => {
 wss.on('close', () => clearInterval(heartbeat));
 
 server.on('error', (e) => { console.error('서버 오류:', e.message); process.exit(1); });
-server.listen(PORT, () => console.log(`Koko 채팅 서버 실행 중: ${useTls ? 'wss' : 'ws'}://0.0.0.0:${PORT}`));
+// 저장된 기록을 먼저 불러온 뒤 접속을 받음 (불러오기 실패해도 서버는 켜짐)
+store.load()
+  .then((items) => { history.push(...items.slice(-HISTORY_SIZE)); })
+  .catch((e) => console.error('기록 불러오기 실패:', e.message))
+  .finally(() => {
+    server.listen(PORT, () => console.log(`Koko 채팅 서버 실행 중: ${useTls ? 'wss' : 'ws'}://0.0.0.0:${PORT} · 기록 ${history.length}개 (${store.name})`));
+  });

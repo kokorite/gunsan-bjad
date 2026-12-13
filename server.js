@@ -20,23 +20,21 @@
 //     {"type":"who","users":["코코","친구"],"online":2}
 //     {"type":"error","text":"..."}
 // 차단은 게임(클라이언트)이 저장한 목록으로 화면에서 가립니다.
+// 금칙어·도배 방지 규칙은 moderation.js 맨 위 설명 참고.
 
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const { WebSocketServer } = require('ws');
 const { createStore, info: storeInfo } = require('./history_store');
+const mod = require('./moderation');
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_TEXT = 200;          // 메시지 최대 글자 수
 const MAX_NICK = 16;           // 닉네임 최대 글자 수
 const HISTORY_SIZE = 50;       // 새 접속자에게 보여줄 최근 메시지 수
-const RATE_WINDOW_MS = 5000;   // 도배 방지: 5초 동안
-const RATE_MAX = 5;            //            최대 5개 (전체 채팅 + 귓속말 합산)
 const HEARTBEAT_MS = 30000;    // 끊긴 연결 정리 주기
 
-// 간단한 욕설 필터 (필요하면 단어 추가). 해당 부분을 * 로 가림
-const BAD_WORDS = ['씨발', '시발', 'ㅅㅂ', '병신', 'ㅂㅅ', '개새끼', '좆', 'fuck', 'shit'];
 
 const history = [];
 // 기록 저장소 (Upstash Redis / 파일 / 메모리). 서버가 다시 켜지면 여기서 최근 기록을 불러옴
@@ -52,7 +50,7 @@ function onHttp(req, res) {
   if (req.url === '/status') {
     // 저장소 상태 확인용 (토큰 등 비밀값은 보여 주지 않음)
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ store: store.name, host: store.host || null, history: history.length, online: onlineCount(), ...storeInfo, uptimeSec: Math.round(process.uptime()) }, null, 2));
+    res.end(JSON.stringify({ store: store.name, host: store.host || null, history: history.length, online: onlineCount(), ...storeInfo, moderation: { words: mod.wordCount(), ...mod.stats }, uptimeSec: Math.round(process.uptime()) }, null, 2));
     return;
   }
   res.writeHead(404);
@@ -71,12 +69,9 @@ function clean(text, maxLen) {
   return String(text ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
 }
 
+/** 금칙어 가리기 + 같은 글자 반복 줄이기 */
 function filterBad(text) {
-  let out = text;
-  for (const w of BAD_WORDS) {
-    out = out.split(new RegExp(w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')).join('*'.repeat(w.length));
-  }
-  return out;
+  return mod.maskBad(mod.squeezeRepeats(text)).text;
 }
 
 function users() {
@@ -127,22 +122,17 @@ function system(text) {
   console.log(`[system] ${text}`);
 }
 
-/** 도배 방지. 통과하면 true */
-function allowSend(ws) {
-  const t = now();
-  ws.sent = ws.sent.filter(s => t - s < RATE_WINDOW_MS);
-  if (ws.sent.length >= RATE_MAX) {
-    send(ws, { type: 'error', text: '메시지를 너무 빨리 보내고 있습니다. 잠시 후 다시 시도하세요.' });
-    return false;
-  }
-  ws.sent.push(t);
-  return true;
+/** 도배 방지 검사. 막히면 본인에게만 안내하고 false */
+function allowSend(ws, text) {
+  const r = mod.checkSend(ws, text);
+  if (!r.ok) send(ws, { type: 'error', text: r.reason });
+  return r.ok;
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.nick = null;
-  ws.sent = [];   // 도배 방지용 최근 전송 시각
+  mod.initClient(ws, req);   // 접속 주소(IP) + 도배 방지용 기록
   ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', (raw) => {
@@ -163,6 +153,8 @@ wss.on('connection', (ws) => {
       }
       case 'nick': {
         const old = ws.nick;
+        const nr = mod.checkNick(ws);
+        if (!nr.ok) return send(ws, { type: 'error', text: nr.reason });
         ws.nick = uniqueNick(msg.nick, ws);
         if (old !== ws.nick) {
           send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history: [] });
@@ -172,7 +164,7 @@ wss.on('connection', (ws) => {
       }
       case 'chat': {
         const text = filterBad(clean(msg.text, MAX_TEXT));
-        if (!text || !allowSend(ws)) return;
+        if (!text || !allowSend(ws, text)) return;
         const out = { type: 'chat', nick: ws.nick, text, ts: now() };
         pushHistory(out);
         broadcast(out);
@@ -186,7 +178,7 @@ wss.on('connection', (ws) => {
         const target = findByNick(msg.to);
         if (!target) return send(ws, { type: 'error', text: `'${clean(msg.to, MAX_NICK)}' 님은 접속해 있지 않습니다.` });
         if (target === ws) return send(ws, { type: 'error', text: '자기 자신에게는 귓속말을 보낼 수 없습니다.' });
-        if (!allowSend(ws)) return;
+        if (!allowSend(ws, text)) return;
         const out = { type: 'whisper', from: ws.nick, to: target.nick, text, ts: now() };
         send(target, out);
         send(ws, out);

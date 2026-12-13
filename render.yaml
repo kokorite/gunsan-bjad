@@ -1,0 +1,10 @@
+# Render.com 배포 설정 (Blueprint). Render 가 HTTPS/WSS 인증서를 자동으로 붙여 줌
+# → 게임 접속 주소: wss://<서비스이름>.onrender.com
+services:
+  - type: web
+    name: koko-chat
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /health

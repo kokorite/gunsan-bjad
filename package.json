@@ -1,0 +1,17 @@
+{
+  "name": "koko-chat-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Test58MCP 게임 채팅용 로컬 WebSocket 서버",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "bot": "node test_client.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

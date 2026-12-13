@@ -1,0 +1,215 @@
+// Test58MCP 게임 채팅 서버
+// 실행: node server.js
+//   PORT          포트 (기본 8080. Render/Fly.io 같은 호스팅은 자동으로 넣어 줌)
+//   TLS_CERT/TLS_KEY  인증서 파일 경로를 주면 이 서버가 직접 wss:// 로 동작
+//                 (호스팅 서비스가 HTTPS 를 대신 처리하면 필요 없음 → 게임은 wss://도메인 으로 접속)
+//   http://주소:포트/health  → "ok" (호스팅의 상태 확인용)
+//
+// 프로토콜 (모두 JSON 텍스트 1줄)
+//   클라이언트 → 서버
+//     {"type":"hello","nick":"코코"}                 접속 직후 1회. 닉네임 등록
+//     {"type":"chat","text":"안녕"}                  전체 채팅
+//     {"type":"whisper","to":"친구","text":"안녕"}    귓속말 (보낸 사람과 받는 사람에게만 전달)
+//     {"type":"nick","nick":"새이름"}                 닉네임 변경
+//     {"type":"who"}                                 접속자 목록 요청
+//   서버 → 클라이언트
+//     {"type":"welcome","nick":"코코","online":3,"history":[...]}   등록 완료 + 최근 메시지
+//     {"type":"chat","nick":"코코","text":"안녕","ts":1765580000000}
+//     {"type":"whisper","from":"코코","to":"친구","text":"안녕","ts":...}
+//     {"type":"system","text":"코코 님이 접속했습니다.","online":3,"ts":...}
+//     {"type":"who","users":["코코","친구"],"online":2}
+//     {"type":"error","text":"..."}
+// 차단은 게임(클라이언트)이 저장한 목록으로 화면에서 가립니다.
+
+const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const { WebSocketServer } = require('ws');
+
+const PORT = Number(process.env.PORT) || 8080;
+const MAX_TEXT = 200;          // 메시지 최대 글자 수
+const MAX_NICK = 16;           // 닉네임 최대 글자 수
+const HISTORY_SIZE = 50;       // 새 접속자에게 보여줄 최근 메시지 수
+const RATE_WINDOW_MS = 5000;   // 도배 방지: 5초 동안
+const RATE_MAX = 5;            //            최대 5개 (전체 채팅 + 귓속말 합산)
+const HEARTBEAT_MS = 30000;    // 끊긴 연결 정리 주기
+
+// 간단한 욕설 필터 (필요하면 단어 추가). 해당 부분을 * 로 가림
+const BAD_WORDS = ['씨발', '시발', 'ㅅㅂ', '병신', 'ㅂㅅ', '개새끼', '좆', 'fuck', 'shit'];
+
+const history = [];
+
+// ① HTTP(S) 서버 + 상태 확인 주소. WebSocket 은 같은 포트를 공유
+function onHttp(req, res) {
+  if (req.url === '/health' || req.url === '/') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('ok');
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+}
+const useTls = process.env.TLS_CERT && process.env.TLS_KEY;
+const server = useTls
+  ? https.createServer({ cert: fs.readFileSync(process.env.TLS_CERT), key: fs.readFileSync(process.env.TLS_KEY) }, onHttp)
+  : http.createServer(onHttp);
+const wss = new WebSocketServer({ server });
+
+function now() { return Date.now(); }
+
+function clean(text, maxLen) {
+  // 제어문자 제거 + 앞뒤 공백 정리 + 길이 제한
+  return String(text ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
+}
+
+function filterBad(text) {
+  let out = text;
+  for (const w of BAD_WORDS) {
+    out = out.split(new RegExp(w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')).join('*'.repeat(w.length));
+  }
+  return out;
+}
+
+function users() {
+  return [...wss.clients].filter(c => c.nick).map(c => c.nick);
+}
+
+function onlineCount() { return users().length; }
+
+function findByNick(nick) {
+  const lower = String(nick ?? '').toLowerCase();
+  for (const c of wss.clients) if (c.nick && c.nick.toLowerCase() === lower) return c;
+  return null;
+}
+
+function uniqueNick(wanted, self) {
+  let base = clean(wanted, MAX_NICK).replace(/\s+/g, '_') || '플레이어';   // 귓속말 명령을 위해 공백 금지
+  base = filterBad(base);
+  const taken = new Set([...wss.clients].filter(c => c !== self && c.nick).map(c => c.nick.toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  for (let i = 2; i < 1000; i++) {
+    const cand = (base.slice(0, MAX_NICK - String(i).length) + i);
+    if (!taken.has(cand.toLowerCase())) return cand;
+  }
+  return base + now() % 1000;
+}
+
+function send(ws, obj) {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function broadcast(obj) {
+  const data = JSON.stringify(obj);
+  for (const c of wss.clients) {
+    if (c.readyState === c.OPEN && c.nick) c.send(data);
+  }
+}
+
+function pushHistory(msg) {
+  history.push(msg);
+  if (history.length > HISTORY_SIZE) history.shift();
+}
+
+function system(text) {
+  const msg = { type: 'system', text, online: onlineCount(), ts: now() };
+  pushHistory(msg);
+  broadcast(msg);
+  console.log(`[system] ${text}`);
+}
+
+/** 도배 방지. 통과하면 true */
+function allowSend(ws) {
+  const t = now();
+  ws.sent = ws.sent.filter(s => t - s < RATE_WINDOW_MS);
+  if (ws.sent.length >= RATE_MAX) {
+    send(ws, { type: 'error', text: '메시지를 너무 빨리 보내고 있습니다. 잠시 후 다시 시도하세요.' });
+    return false;
+  }
+  ws.sent.push(t);
+  return true;
+}
+
+wss.on('connection', (ws) => {
+  ws.isAlive = true;
+  ws.nick = null;
+  ws.sent = [];   // 도배 방지용 최근 전송 시각
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return send(ws, { type: 'error', text: '잘못된 메시지 형식' }); }
+
+    if (msg.type !== 'hello' && !ws.nick) {
+      return send(ws, { type: 'error', text: '먼저 hello 를 보내야 합니다' });
+    }
+
+    switch (msg.type) {
+      case 'hello': {
+        if (ws.nick) return;   // 이미 등록됨
+        ws.nick = uniqueNick(msg.nick, ws);
+        send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history });
+        system(`${ws.nick} 님이 접속했습니다.`);
+        break;
+      }
+      case 'nick': {
+        const old = ws.nick;
+        ws.nick = uniqueNick(msg.nick, ws);
+        if (old !== ws.nick) {
+          send(ws, { type: 'welcome', nick: ws.nick, online: onlineCount(), history: [] });
+          system(`${old} 님이 닉네임을 ${ws.nick}(으)로 바꿨습니다.`);
+        }
+        break;
+      }
+      case 'chat': {
+        const text = filterBad(clean(msg.text, MAX_TEXT));
+        if (!text || !allowSend(ws)) return;
+        const out = { type: 'chat', nick: ws.nick, text, ts: now() };
+        pushHistory(out);
+        broadcast(out);
+        console.log(`[chat] ${ws.nick}: ${text}`);
+        break;
+      }
+      case 'whisper': {
+        // ② 귓속말: 기록(history)에 남기지 않고 두 사람에게만 전달
+        const text = filterBad(clean(msg.text, MAX_TEXT));
+        if (!text) return;
+        const target = findByNick(msg.to);
+        if (!target) return send(ws, { type: 'error', text: `'${clean(msg.to, MAX_NICK)}' 님은 접속해 있지 않습니다.` });
+        if (target === ws) return send(ws, { type: 'error', text: '자기 자신에게는 귓속말을 보낼 수 없습니다.' });
+        if (!allowSend(ws)) return;
+        const out = { type: 'whisper', from: ws.nick, to: target.nick, text, ts: now() };
+        send(target, out);
+        send(ws, out);
+        console.log(`[whisper] ${ws.nick} -> ${target.nick}`);   // 내용은 서버 로그에 남기지 않음
+        break;
+      }
+      case 'who': {
+        send(ws, { type: 'who', users: users(), online: onlineCount() });
+        break;
+      }
+      default:
+        send(ws, { type: 'error', text: `알 수 없는 type: ${msg.type}` });
+    }
+  });
+
+  ws.on('close', () => {
+    if (ws.nick) {
+      const nick = ws.nick;
+      ws.nick = null;
+      system(`${nick} 님이 나갔습니다.`);
+    }
+  });
+});
+
+// 응답 없는 연결 정리
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, HEARTBEAT_MS);
+wss.on('close', () => clearInterval(heartbeat));
+
+server.on('error', (e) => { console.error('서버 오류:', e.message); process.exit(1); });
+server.listen(PORT, () => console.log(`Koko 채팅 서버 실행 중: ${useTls ? 'wss' : 'ws'}://0.0.0.0:${PORT}`));

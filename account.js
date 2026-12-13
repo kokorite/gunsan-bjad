@@ -16,6 +16,10 @@
 //   GET    /account/characters  (Authorization: Bearer 토큰) → {ok, characters}
 //   POST   /account/characters  {slot, name, modelId}       → {ok, character}
 //   DELETE /account/characters/<id>                         → {ok}
+//   GET    /account/characters/<id>/save                    → {ok, save: {data, version, updatedAt} | null}
+//   PUT    /account/characters/<id>/save {data, baseVersion} → {ok, version, updatedAt}
+//          baseVersion = 불러온 version (처음이면 0). 그 사이 다른 곳에서 저장했으면 409 save_conflict
+//          표: supabase_character_saves.sql
 // 실패: {ok:false, code, error:"한국어 안내"}   토큰 만료: 401 code "token_expired" (게임이 refresh 후 다시 시도)
 
 // 붙여넣기 실수(앞뒤 공백, 따옴표, 줄바꿈)는 정리
@@ -36,6 +40,8 @@ function keyShape(k) {
 const EMAIL_DOMAIN = 'koko.local';
 const MAX_SLOTS = 3;
 const MAX_BODY = 4096;
+const MAX_SAVE_BODY = 70 * 1024;	// 캐릭터 저장 요청 (data 는 64KB 까지)
+const MAX_SAVE_DATA = 60 * 1024;
 
 const stats = { signups: 0, logins: 0, failedLogins: 0, created: 0, deleted: 0, rateLimited: 0, lastError: null, lastErrorAt: null };
 
@@ -198,14 +204,53 @@ async function deleteCharacter(token, id) {
   return {};
 }
 
+// ── 캐릭터별 저장 데이터 (character_saves) ──
+const checkCharId = (id) => { if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(400, 'invalid', '캐릭터 ID 가 잘못되었습니다.'); };
+const saveOf = (r) => ({ data: r.data, version: r.version, updatedAt: r.updated_at });
+
+async function getSave(token, id) {
+  checkCharId(id);
+  const r = await supa(`/rest/v1/character_saves?character_id=eq.${id}&select=data,version,updated_at`, { userToken: token });
+  if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
+  if (r.status >= 400) { noteError('getSave', r); throw new ApiError(502, 'server', '저장 데이터를 불러오지 못했습니다.'); }
+  stats.saveLoads = (stats.saveLoads || 0) + 1;
+  return { save: Array.isArray(r.json) && r.json.length ? saveOf(r.json[0]) : null };
+}
+
+async function putSave(token, id, body) {
+  checkCharId(id);
+  const base = Number(body.baseVersion);
+  if (!Number.isInteger(base) || base < 0) throw new ApiError(400, 'invalid', 'baseVersion 이 잘못되었습니다.');
+  if (!body.data || typeof body.data !== 'object' || Array.isArray(body.data)) throw new ApiError(400, 'invalid', '저장 데이터 형식이 잘못되었습니다.');
+  if (Buffer.byteLength(JSON.stringify(body.data)) > MAX_SAVE_DATA) throw new ApiError(413, 'too_large', '저장 데이터가 너무 큽니다.');
+  let r;
+  if (base === 0) {
+    // 처음 저장: user_id 는 기본값 auth.uid(). 남의 캐릭터 ID 면 RLS(insert 정책)가 막음
+    r = await supa('/rest/v1/character_saves', { method: 'POST', userToken: token, prefer: 'return=representation', body: { character_id: id, data: body.data, version: 1 } });
+    if (r.json && r.json.code === '23505') throw new ApiError(409, 'save_conflict', '다른 곳에서 먼저 저장된 데이터가 있습니다.');
+    if (r.json && (r.json.code === '42501' || r.json.code === '23503')) throw new ApiError(404, 'not_found', '캐릭터를 찾을 수 없습니다.');
+  } else {
+    // 내가 읽은 version 일 때만 덮어씀 (아니면 0줄 → 충돌)
+    r = await supa(`/rest/v1/character_saves?character_id=eq.${id}&version=eq.${base}`, { method: 'PATCH', userToken: token, prefer: 'return=representation', body: { data: body.data, version: base + 1, updated_at: new Date().toISOString() } });
+  }
+  if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
+  if (r.status >= 400) { noteError('putSave', r); throw new ApiError(502, 'server', '저장하지 못했습니다.'); }
+  if (!Array.isArray(r.json) || r.json.length === 0) {
+    stats.saveConflicts = (stats.saveConflicts || 0) + 1;
+    throw new ApiError(409, 'save_conflict', '다른 곳에서 더 새로 저장된 데이터가 있어 저장하지 않았습니다.');
+  }
+  stats.saves = (stats.saves || 0) + 1;
+  return { version: r.json[0].version, updatedAt: r.json[0].updated_at };
+}
+
 // ── HTTP 연결 ──
-function readBody(req) {
+function readBody(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > MAX_BODY) { reject(new ApiError(413, 'too_large', '요청이 너무 큽니다.')); req.destroy(); return; }
+      if (size > limit) { reject(new ApiError(413, 'too_large', '요청이 너무 큽니다.')); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => {
@@ -240,6 +285,9 @@ function handle(req, res) {
     if (req.method === 'POST' && url === '/account/characters') return createCharacter(needToken(), await readBody(req));
     const m = url.match(/^\/account\/characters\/([^/]+)$/);
     if (req.method === 'DELETE' && m) return deleteCharacter(needToken(), m[1]);
+    const ms = url.match(/^\/account\/characters\/([^/]+)\/save$/);
+    if (req.method === 'GET' && ms) return getSave(needToken(), ms[1]);
+    if (req.method === 'PUT' && ms) return putSave(needToken(), ms[1], await readBody(req, MAX_SAVE_BODY));
     throw new ApiError(404, 'not_found', '없는 주소입니다.');
   })().then(
     (data) => reply(res, 200, { ok: true, ...data }),

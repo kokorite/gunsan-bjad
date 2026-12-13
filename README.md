@@ -77,4 +77,5 @@
 - 아이디는 Supabase Auth 에 `아이디@koko.local` 이메일로 저장 (Supabase 의 Confirm email 은 꺼 둠)
 - 캐릭터 요청은 플레이어 로그인 토큰으로 보내므로 RLS 가 적용됨 → 자기 캐릭터만
 - 테이블: `supabase_schema.sql` 을 Supabase SQL Editor 에 붙여넣고 실행
+- 캐릭터별 저장(인벤토리): `supabase_character_saves.sql` 도 실행. API: GET/PUT `/account/characters/<id>/save` (version 이 맞을 때만 덮어씀)
 - 상태 확인: `/status` 의 `account` (configured, 가입/로그인 수, 마지막 오류)

@@ -5,21 +5,27 @@
 const fs = require('fs');
 
 const KEY = process.env.HISTORY_KEY || 'koko:history';
+const RESET_KEY = KEY + ':reset';   // 마지막으로 적용한 기록 초기화 번호
 
 // /status 에 보여 줄 상태 (비밀값은 넣지 않음)
-const info = { lastError: null, lastErrorAt: null, saved: 0, loaded: 0 };
+const info = { lastError: null, lastErrorAt: null, saved: 0, loaded: 0, resetId: null, resetApplied: false };
 function fail(where, e) { info.lastError = `${where}: ${e.message}`; info.lastErrorAt = new Date().toISOString(); console.error(info.lastError); }
 
-function createStore(maxSize) {
+/**
+ * @param maxSize 보관할 최근 메시지 수
+ * @param resetId 기록 초기화 번호. 저장소에 기록된 번호와 다르면 켜질 때 기록을 한 번 비움
+ */
+function createStore(maxSize, resetId) {
+  info.resetId = resetId || null;
   const url = (process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/+$/, '');
   const token = process.env.UPSTASH_REDIS_REST_TOKEN || '';
-  if (url && token) return upstashStore(url, token, maxSize);
+  if (url && token) return upstashStore(url, token, maxSize, resetId);
   if (url || token) info.lastError = `Upstash 설정 불완전: URL ${url ? '있음' : '없음'}, TOKEN ${token ? '있음' : '없음'}`;
-  if (process.env.HISTORY_FILE) return fileStore(process.env.HISTORY_FILE, maxSize);
+  if (process.env.HISTORY_FILE) return fileStore(process.env.HISTORY_FILE, maxSize, resetId);
   return { name: '메모리(재시작하면 지워짐)', load: async () => [], append: () => {} };
 }
 
-function upstashStore(url, token, maxSize) {
+function upstashStore(url, token, maxSize, resetId) {
   async function call(path, body) {
     const res = await fetch(url + path, {
       method: 'POST',
@@ -40,6 +46,16 @@ function upstashStore(url, token, maxSize) {
     name: 'Upstash Redis',
     host: (() => { try { return new URL(url).host; } catch { return '(주소 형식 오류)'; } })(),
     async load() {
+      if (resetId) {
+        const cur = (await call('', ['GET', RESET_KEY])).result;
+        if (cur !== resetId) {
+          // 초기화 번호가 바뀜 → 기록을 비우고 새 번호를 저장 (한 번만 일어남)
+          await call('/pipeline', [['DEL', KEY], ['SET', RESET_KEY, resetId]]);
+          info.resetApplied = true;
+          console.log(`기록 초기화 적용: ${cur || '(없음)'} → ${resetId}`);
+          return [];
+        }
+      }
       const out = await call('', ['LRANGE', KEY, String(-maxSize), '-1']);
       const items = (out.result || []).map((s) => { try { return JSON.parse(s); } catch { return null; } }).filter(Boolean);
       info.loaded = items.length;
@@ -54,12 +70,19 @@ function upstashStore(url, token, maxSize) {
   };
 }
 
-function fileStore(file, maxSize) {
+function fileStore(file, maxSize, resetId) {
   let items = [];
   let timer = null;
   return {
     name: `파일(${file})`,
     async load() {
+      let cur = null;
+      try { cur = fs.readFileSync(file + '.reset', 'utf8').trim(); } catch {}
+      if (resetId && cur !== resetId) {
+        fs.writeFileSync(file, '[]'); fs.writeFileSync(file + '.reset', resetId);
+        info.resetApplied = true;
+        return [];
+      }
       try { items = JSON.parse(fs.readFileSync(file, 'utf8')).slice(-maxSize); } catch { items = []; }
       return items.slice();
     },

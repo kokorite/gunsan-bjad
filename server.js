@@ -34,11 +34,14 @@ const MAX_TEXT = 200;          // 메시지 최대 글자 수
 const MAX_NICK = 16;           // 닉네임 최대 글자 수
 const HISTORY_SIZE = 50;       // 새 접속자에게 보여줄 최근 메시지 수
 const HEARTBEAT_MS = 30000;    // 끊긴 연결 정리 주기
+// 기록 초기화 번호: 이 값을 다른 문자열로 바꿔 배포하면, 서버가 켜질 때 저장된 채팅 기록을 한 번 모두 지움
+//   (예: 테스트 메시지 정리). 같은 값으로 다시 켜지면 아무것도 지우지 않음
+const HISTORY_RESET_ID = '2026-12-13-테스트기록정리';
 
 
 const history = [];
 // 기록 저장소 (Upstash Redis / 파일 / 메모리). 서버가 다시 켜지면 여기서 최근 기록을 불러옴
-const store = createStore(HISTORY_SIZE);
+const store = createStore(HISTORY_SIZE, HISTORY_RESET_ID);
 
 // ① HTTP(S) 서버 + 상태 확인 주소. WebSocket 은 같은 포트를 공유
 function onHttp(req, res) {

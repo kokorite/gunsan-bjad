@@ -40,3 +40,7 @@ create policy "own characters: delete" on public.characters
 revoke all on public.characters from anon;
 revoke all on public.characters from authenticated;
 grant select, insert, delete on public.characters to authenticated;
+
+-- 채팅 닉네임 주인 확인 (2026-12-14): 서버(비밀 키 = service_role)가 캐릭터 이름의 주인만 찾을 수 있게
+-- 이름과 주인 ID 두 칸만 읽기 허용 (쓰기·다른 칸은 허용하지 않음)
+grant select (user_id, name) on public.characters to service_role;

@@ -100,6 +100,10 @@ function checkFailLimits(ip, id) {
   if (id && loginFails.count(id) >= LIMITS.idFails) throw limited('이 아이디로 비밀번호를 너무 많이 틀렸습니다. 10분 뒤에 다시 해 주세요.');
 }
 function noteFail(ip, id) { ipFails.add(ip); if (id) loginFails.add(id); }
+// 실패 응답은 시작 후 최소 1초 뒤에 보냄: 있는 아이디(비밀번호 해시 검사)와 없는 아이디(바로 거절)의
+// 응답 시간 차이로 아이디가 있는지 알아내지 못하게
+const FAIL_FLOOR_MS = 1000;
+async function failFloor(t0) { const wait = FAIL_FLOOR_MS - (Date.now() - t0); if (wait > 0) await new Promise((r) => setTimeout(r, wait)); }
 
 // ── Supabase 호출 ──
 async function supa(path, { method = 'GET', body, userToken, prefer } = {}) {
@@ -167,9 +171,10 @@ async function login(body, ip) {
   if (checkLoginId(body.loginId) || typeof body.password !== 'string' || !body.password) throw new ApiError(400, 'invalid', '아이디와 비밀번호를 입력하세요.');
   const id = body.loginId.toLowerCase();
   checkFailLimits(ip, id);
+  const t0 = Date.now();
   const r = await supa('/auth/v1/token?grant_type=password', { method: 'POST', body: { email: toEmail(body.loginId), password: body.password } });
   if (r.status >= 400) {
-    if (r.status === 400) { stats.failedLogins++; noteFail(ip, id); throw new ApiError(401, 'bad_credentials', '아이디 또는 비밀번호가 맞지 않습니다.'); }
+    if (r.status === 400) { stats.failedLogins++; noteFail(ip, id); await failFloor(t0); throw new ApiError(401, 'bad_credentials', '아이디 또는 비밀번호가 맞지 않습니다.'); }
     if (r.status === 429) throw new ApiError(429, 'rate_limited', '로그인 요청이 너무 많습니다. 잠시 후 다시 해 주세요.');
     noteError('login', r);
     throw new ApiError(502, 'server', '로그인에 실패했습니다. 잠시 후 다시 해 주세요.');
@@ -234,6 +239,8 @@ function codeMatches(code, stored) {
   const got = crypto.scryptSync(normCode(code), salt, want.length);
   return got.length === want.length && crypto.timingSafeEqual(got, want);
 }
+// 없는 아이디일 때도 같은 시간이 걸리도록 비교할 가짜 해시 (원문은 아무도 모름)
+const DUMMY_CODE_HASH = hashCode(crypto.randomBytes(16).toString('hex'));
 const recoveryMissing = (r) => r.status === 404 || /PGRST205|account_recovery/.test(JSON.stringify(r.json || ''));
 
 /** 새 코드를 만들어 저장하고 코드 원문을 돌려줌. 표가 없거나 실패하면 null (가입 자체는 막지 않음) */
@@ -267,6 +274,7 @@ async function recoverPassword(body, ip) {
   if (e) throw new ApiError(400, 'invalid', '새 ' + e);
   checkFailLimits(ip, null);	// 아이디별은 아래 복구 전용 제한 (1시간에 10번)
   if (recoverLocked(id)) throw new ApiError(429, 'rate_limited', '이 아이디로 복구 시도가 너무 많습니다. 1시간 뒤에 다시 해 주세요.');
+  const t0 = Date.now();
   const r = await supa(`/rest/v1/account_recovery?select=user_id,code_hash&login_id=eq.${encodeURIComponent(id)}`);
   if (r.status >= 400) {
     noteError('recovery read', r);
@@ -274,9 +282,11 @@ async function recoverPassword(body, ip) {
     throw new ApiError(502, 'server', '복구에 실패했습니다. 잠시 후 다시 해 주세요.');
   }
   const row = Array.isArray(r.json) ? r.json[0] : null;
-  if (!row || !codeMatches(body.code, row.code_hash)) {
+  const matched = codeMatches(body.code, row ? row.code_hash : DUMMY_CODE_HASH) && !!row;	// 없는 아이디도 해시 비교는 함
+  if (!matched) {
     noteRecoverFail(id);
     noteFail(ip, null);
+    await failFloor(t0);
     stats.recoverFailed = (stats.recoverFailed || 0) + 1;
     // 아이디가 없는지 코드가 틀렸는지는 알려 주지 않음
     throw new ApiError(401, 'bad_recovery', '아이디 또는 복구 코드가 맞지 않습니다.');

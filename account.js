@@ -165,6 +165,52 @@ async function logout(token) {
   return {};
 }
 
+// ── 비밀번호 변경 · 회원 탈퇴 (둘 다 현재 비밀번호를 다시 확인) ──
+// 토큰 주인의 이메일로 비밀번호 로그인을 한 번 더 해서 본인 확인 → 새로 받은 세션으로 처리
+async function reauth(token, password, ip) {
+  if (typeof password !== 'string' || !password) throw new ApiError(400, 'invalid', '현재 비밀번호를 입력하세요.');
+  const u = await supa('/auth/v1/user', { userToken: token });
+  if (u.status === 401 || u.status === 403) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
+  if (u.status >= 400 || !u.json || !u.json.email) { noteError('reauth user', u); throw new ApiError(502, 'server', '계정 정보를 확인하지 못했습니다.'); }
+  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  const r = await supa('/auth/v1/token?grant_type=password', { method: 'POST', body: { email: u.json.email, password } });
+  if (r.status === 400) { stats.failedLogins++; throw new ApiError(401, 'bad_password', '현재 비밀번호가 맞지 않습니다.'); }
+  if (r.status === 429) throw new ApiError(429, 'rate_limited', '요청이 너무 많습니다. 잠시 후 다시 해 주세요.');
+  if (r.status >= 400 || !r.json || !r.json.access_token) { noteError('reauth', r); throw new ApiError(502, 'server', '본인 확인에 실패했습니다. 잠시 후 다시 해 주세요.'); }
+  if (r.json.user.id !== u.json.id) throw new ApiError(401, 'bad_password', '현재 비밀번호가 맞지 않습니다.');
+  return r.json;	// 새 세션 (access_token, refresh_token, user)
+}
+
+async function changePassword(token, body, ip) {
+  const e = checkPassword(body.newPassword);
+  if (e) throw new ApiError(400, 'invalid', '새 ' + e);
+  if (body.newPassword === body.currentPassword) throw new ApiError(400, 'same_password', '새 비밀번호가 지금 비밀번호와 같습니다.');
+  const s = await reauth(token, body.currentPassword, ip);
+  const r = await supa('/auth/v1/user', { method: 'PUT', userToken: s.access_token, body: { password: body.newPassword } });
+  if (r.status >= 400) {
+    const code = r.json && (r.json.error_code || r.json.code);
+    if (code === 'same_password') throw new ApiError(400, 'same_password', '새 비밀번호가 지금 비밀번호와 같습니다.');
+    if (code === 'weak_password') throw new ApiError(400, 'weak_password', '비밀번호가 너무 약합니다. 더 길게 만들어 주세요.');
+    noteError('password', r);
+    throw new ApiError(502, 'server', '비밀번호를 바꾸지 못했습니다. 잠시 후 다시 해 주세요.');
+  }
+  // 다른 PC·예전 세션의 로그인 유지(refresh token)를 모두 끊음. 이 요청에서 받은 새 세션만 남김
+  const o = await supa('/auth/v1/logout?scope=others', { method: 'POST', userToken: s.access_token });
+  if (o.status >= 400) noteError('password logout others', o);
+  stats.passwordChanges = (stats.passwordChanges || 0) + 1;
+  return { user: userOf(s.user), session: sessionOf(s) };
+}
+
+async function deleteAccount(token, body, ip) {
+  const s = await reauth(token, body.password, ip);
+  // 관리자 삭제 (비밀 키). characters → character_saves 는 on delete cascade 로 함께 지워짐
+  const r = await supa(`/auth/v1/admin/users/${encodeURIComponent(s.user.id)}`, { method: 'DELETE' });
+  if (r.status >= 400) { noteError('delete account', r); throw new ApiError(502, 'server', '탈퇴 처리에 실패했습니다. 잠시 후 다시 해 주세요.'); }
+  tokenCache.clear();
+  stats.accountsDeleted = (stats.accountsDeleted || 0) + 1;
+  return {};
+}
+
 async function listCharacters(token) {
   const r = await supa('/rest/v1/characters?select=id,name,model_id,slot,created_at&order=slot.asc', { userToken: token });
   if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
@@ -283,6 +329,8 @@ function handle(req, res) {
     if (req.method === 'POST' && url === '/account/logout') return logout(needToken());
     if (req.method === 'GET' && url === '/account/characters') return listCharacters(needToken());
     if (req.method === 'POST' && url === '/account/characters') return createCharacter(needToken(), await readBody(req));
+    if (req.method === 'POST' && url === '/account/password') return changePassword(needToken(), await readBody(req), ip);
+    if (req.method === 'POST' && url === '/account/delete') return deleteAccount(needToken(), await readBody(req), ip);
     const m = url.match(/^\/account\/characters\/([^/]+)$/);
     if (req.method === 'DELETE' && m) return deleteCharacter(needToken(), m[1]);
     const ms = url.match(/^\/account\/characters\/([^/]+)\/save$/);

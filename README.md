@@ -78,6 +78,7 @@
 - 캐릭터 요청은 플레이어 로그인 토큰으로 보내므로 RLS 가 적용됨 → 자기 캐릭터만
 - 테이블: `supabase_schema.sql` 을 Supabase SQL Editor 에 붙여넣고 실행
 - 비밀번호 변경: POST `/account/password` {currentPassword, newPassword} → 새 세션을 돌려주고 다른 PC 의 로그인 유지는 끊음
+- 비밀번호 분실 대비(복구 코드): `supabase_account_recovery.sql` 실행 필요. 가입 때 코드를 한 번 보여 주고, POST `/account/recover` {loginId, code, newPassword} 로 비밀번호를 다시 정함. 코드는 scrypt 해시로만 저장
 - 회원 탈퇴: POST `/account/delete` {password} → 계정·캐릭터·저장 모두 삭제 (SQL 추가 필요 없음)
 - 캐릭터별 저장(인벤토리): `supabase_character_saves.sql` 도 실행. API: GET/PUT `/account/characters/<id>/save` (version 이 맞을 때만 덮어씀)
 - 상태 확인: `/status` 의 `account` (configured, 가입/로그인 수, 마지막 오류)

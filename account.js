@@ -20,7 +20,14 @@
 //   PUT    /account/characters/<id>/save {data, baseVersion} → {ok, version, updatedAt}
 //          baseVersion = 불러온 version (처음이면 0). 그 사이 다른 곳에서 저장했으면 409 save_conflict
 //          표: supabase_character_saves.sql
+//   POST   /account/password {currentPassword, newPassword} → {ok, user, session}  다른 기기 로그인 유지는 끊김
+//   POST   /account/delete   {password}                      → {ok}   계정·캐릭터·저장 삭제
+//   POST   /account/recover  {loginId, code, newPassword}    → {ok, user, session, recoveryCode}  복구 코드로 비밀번호 다시 정하기
+//   POST   /account/recovery-code {password}                 → {ok, recoveryCode}  복구 코드 새로 받기 (옛 코드 무효)
+//          가입 응답에도 recoveryCode 가 옴 (표: supabase_account_recovery.sql. 없으면 null)
 // 실패: {ok:false, code, error:"한국어 안내"}   토큰 만료: 401 code "token_expired" (게임이 refresh 후 다시 시도)
+
+const crypto = require('crypto');
 
 // 붙여넣기 실수(앞뒤 공백, 따옴표, 줄바꿈)는 정리
 const clean = (v) => String(v || '').trim().replace(/^['"]|['"]$/g, '').trim();
@@ -133,7 +140,9 @@ async function signup(body, ip) {
     throw new ApiError(502, 'confirm_on', '가입은 됐지만 바로 로그인할 수 없습니다. (Supabase 의 Confirm email 설정 확인 필요)');
   }
   stats.signups++;
-  return { user: userOf(r.json.user), session: sessionOf(r.json) };
+  // 비밀번호 분실 대비 복구 코드 (실패해도 가입은 됨 → 나중에 계정 관리에서 새로 받기)
+  const recoveryCode = await issueRecoveryCode(r.json.user.id, body.loginId).catch(() => null);
+  return { user: userOf(r.json.user), session: sessionOf(r.json), recoveryCode };
 }
 
 async function login(body, ip) {
@@ -179,6 +188,103 @@ async function reauth(token, password, ip) {
   if (r.status >= 400 || !r.json || !r.json.access_token) { noteError('reauth', r); throw new ApiError(502, 'server', '본인 확인에 실패했습니다. 잠시 후 다시 해 주세요.'); }
   if (r.json.user.id !== u.json.id) throw new ApiError(401, 'bad_password', '현재 비밀번호가 맞지 않습니다.');
   return r.json;	// 새 세션 (access_token, refresh_token, user)
+}
+
+// ── 복구 코드 (비밀번호 분실 대비. 표: supabase_account_recovery.sql) ──
+// 코드: 헷갈리는 글자(0 O 1 I)를 뺀 32글자 중 16자 = 80비트. "ABCD-EFGH-JKLM-NPQR"
+// 저장: scrypt(코드, 소금) 해시만. 코드 원문은 만들 때 게임에 한 번 보내고 서버에는 남기지 않음
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function newRecoveryCode() {
+  const b = crypto.randomBytes(16);
+  let s = '';
+  for (let i = 0; i < 16; i++) s += CODE_ALPHABET[b[i] & 31];
+  return s.match(/.{4}/g).join('-');
+}
+const normCode = (c) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function hashCode(code) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `scrypt$${salt}$${crypto.scryptSync(normCode(code), salt, 32).toString('hex')}`;
+}
+function codeMatches(code, stored) {
+  const [kind, salt, hex] = String(stored || '').split('$');
+  if (kind !== 'scrypt' || !salt || !hex) return false;
+  const want = Buffer.from(hex, 'hex');
+  const got = crypto.scryptSync(normCode(code), salt, want.length);
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+}
+const recoveryMissing = (r) => r.status === 404 || /PGRST205|account_recovery/.test(JSON.stringify(r.json || ''));
+
+/** 새 코드를 만들어 저장하고 코드 원문을 돌려줌. 표가 없거나 실패하면 null (가입 자체는 막지 않음) */
+async function issueRecoveryCode(userId, loginId) {
+  const code = newRecoveryCode();
+  const r = await supa('/rest/v1/account_recovery?on_conflict=user_id', {
+    method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
+    body: { user_id: userId, login_id: loginId.toLowerCase(), code_hash: hashCode(code), updated_at: new Date().toISOString() },
+  });
+  if (r.status >= 400) { noteError('recovery issue', r); return null; }
+  return code;
+}
+
+// 아이디별 복구 실패 횟수 (IP 제한과 별도로, 한 계정을 여러 곳에서 찍어 보는 것 방지): 1시간에 10번
+const recoverFails = new Map();
+function recoverLocked(id) {
+  const now = Date.now();
+  const list = (recoverFails.get(id) || []).filter((t) => now - t < 60 * 60 * 1000);
+  recoverFails.set(id, list);
+  return list.length >= 10;
+}
+function noteRecoverFail(id) {
+  if (recoverFails.size > 5000) recoverFails.clear();
+  recoverFails.set(id, [...(recoverFails.get(id) || []), Date.now()]);
+}
+
+async function recoverPassword(body, ip) {
+  const id = String(body.loginId || '').toLowerCase();
+  if (checkLoginId(id) || !normCode(body.code)) throw new ApiError(400, 'invalid', '아이디와 복구 코드를 입력하세요.');
+  const e = checkPassword(body.newPassword);
+  if (e) throw new ApiError(400, 'invalid', '새 ' + e);
+  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  if (recoverLocked(id)) throw new ApiError(429, 'rate_limited', '이 아이디로 복구 시도가 너무 많습니다. 1시간 뒤에 다시 해 주세요.');
+  const r = await supa(`/rest/v1/account_recovery?select=user_id,code_hash&login_id=eq.${encodeURIComponent(id)}`);
+  if (r.status >= 400) {
+    noteError('recovery read', r);
+    if (recoveryMissing(r)) throw new ApiError(503, 'recovery_not_ready', '복구 기능이 아직 준비되지 않았습니다. (서버 관리자: supabase_account_recovery.sql 실행 필요)');
+    throw new ApiError(502, 'server', '복구에 실패했습니다. 잠시 후 다시 해 주세요.');
+  }
+  const row = Array.isArray(r.json) ? r.json[0] : null;
+  if (!row || !codeMatches(body.code, row.code_hash)) {
+    noteRecoverFail(id);
+    stats.recoverFailed = (stats.recoverFailed || 0) + 1;
+    // 아이디가 없는지 코드가 틀렸는지는 알려 주지 않음
+    throw new ApiError(401, 'bad_recovery', '아이디 또는 복구 코드가 맞지 않습니다.');
+  }
+  const u = await supa(`/auth/v1/admin/users/${encodeURIComponent(row.user_id)}`, { method: 'PUT', body: { password: body.newPassword } });
+  if (u.status >= 400) {
+    const code = u.json && (u.json.error_code || u.json.code);
+    if (code === 'weak_password') throw new ApiError(400, 'weak_password', '비밀번호가 너무 약합니다. 더 길게 만들어 주세요.');
+    noteError('recovery set password', u);
+    throw new ApiError(502, 'server', '비밀번호를 바꾸지 못했습니다. 잠시 후 다시 해 주세요.');
+  }
+  // 새 비밀번호로 로그인 → 다른 기기의 세션(로그인 유지)은 모두 끊음
+  const s = await supa('/auth/v1/token?grant_type=password', { method: 'POST', body: { email: toEmail(id), password: body.newPassword } });
+  if (s.status >= 400 || !s.json || !s.json.access_token) { noteError('recovery login', s); throw new ApiError(502, 'server', '비밀번호는 바뀌었습니다. 새 비밀번호로 로그인해 주세요.'); }
+  const o = await supa('/auth/v1/logout?scope=others', { method: 'POST', userToken: s.json.access_token });
+  if (o.status >= 400) noteError('recovery logout others', o);
+  // 쓴 코드는 버리고 새 코드 (한 번만 쓸 수 있음)
+  const recoveryCode = await issueRecoveryCode(row.user_id, id);
+  recoverFails.delete(id);
+  stats.recovered = (stats.recovered || 0) + 1;
+  return { user: userOf(s.json.user), session: sessionOf(s.json), recoveryCode };
+}
+
+async function newRecoveryCodeFor(token, body, ip) {
+  const s = await reauth(token, body.password, ip);
+  // 본인 확인용으로 만든 세션은 바로 끝냄 (게임은 원래 토큰을 계속 씀)
+  supa('/auth/v1/logout?scope=local', { method: 'POST', userToken: s.access_token }).catch(() => {});
+  const recoveryCode = await issueRecoveryCode(s.user.id, toLoginId(s.user.email));
+  if (!recoveryCode) throw new ApiError(503, 'recovery_not_ready', '복구 코드를 만들지 못했습니다. 잠시 후 다시 해 주세요.');
+  stats.recoveryIssued = (stats.recoveryIssued || 0) + 1;
+  return { recoveryCode };
 }
 
 async function changePassword(token, body, ip) {
@@ -330,6 +436,8 @@ function handle(req, res) {
     if (req.method === 'GET' && url === '/account/characters') return listCharacters(needToken());
     if (req.method === 'POST' && url === '/account/characters') return createCharacter(needToken(), await readBody(req));
     if (req.method === 'POST' && url === '/account/password') return changePassword(needToken(), await readBody(req), ip);
+    if (req.method === 'POST' && url === '/account/recover') return recoverPassword(await readBody(req), ip);
+    if (req.method === 'POST' && url === '/account/recovery-code') return newRecoveryCodeFor(needToken(), await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/delete') return deleteAccount(needToken(), await readBody(req), ip);
     const m = url.match(/^\/account\/characters\/([^/]+)$/);
     if (req.method === 'DELETE' && m) return deleteCharacter(needToken(), m[1]);

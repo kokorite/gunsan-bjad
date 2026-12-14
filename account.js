@@ -470,7 +470,6 @@ function handle(req, res) {
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     const needToken = () => { if (!token) throw new ApiError(401, 'no_token', '로그인이 필요합니다.'); return token; };
 
-    if (req.method === 'GET' && url === '/account/ip-check') return { parsed: ip };	// 임시 점검용 (자기 IP 만)
     if (req.method === 'POST' && url === '/account/signup') return signup(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/login') return login(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/refresh') return refresh(await readBody(req));

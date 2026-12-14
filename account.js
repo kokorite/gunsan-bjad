@@ -469,6 +469,11 @@ function handle(req, res) {
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     const needToken = () => { if (!token) throw new ApiError(401, 'no_token', '로그인이 필요합니다.'); return token; };
 
+    // 임시 점검용: 이 요청을 보낸 쪽의 IP 를 서버가 어떻게 보는지 (자기 정보만 돌려줌)
+    if (req.method === 'GET' && url === '/account/ip-check') {
+      const h = req.headers;
+      return { parsed: ip, xff: h['x-forwarded-for'] || null, xRealIp: h['x-real-ip'] || null, cfConnectingIp: h['cf-connecting-ip'] || null, trueClientIp: h['true-client-ip'] || null, remote: req.socket.remoteAddress || null };
+    }
     if (req.method === 'POST' && url === '/account/signup') return signup(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/login') return login(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/refresh') return refresh(await readBody(req));

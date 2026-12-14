@@ -16,6 +16,7 @@
 //   GET    /account/characters  (Authorization: Bearer 토큰) → {ok, characters}
 //   POST   /account/characters  {slot, name, modelId}       → {ok, character}
 //   DELETE /account/characters/<id>                         → {ok}
+//   GET    /account/version   (헤더 X-Koko-Game-Version)     → {updateRequired, updateAvailable, minVersion, latestVersion, downloadUrl}
 //   PATCH  /account/characters/<id>   {name}                → {character}   (이름 바꾸기, supabase_character_rename.sql 필요)
 //   GET    /account/characters/<id>/save                    → {ok, save: {data, version, updatedAt} | null}
 //   PUT    /account/characters/<id>/save {data, baseVersion} → {ok, version, updatedAt}
@@ -35,6 +36,33 @@ const { clientIp } = require('./client_ip');
 const clean = (v) => String(v || '').trim().replace(/^['"]|['"]$/g, '').trim();
 const SUPABASE_URL = clean(process.env.SUPABASE_URL).replace(/\/+$/, '');
 const SECRET_KEY = clean(process.env.SUPABASE_SECRET_KEY);
+
+// ── 게임 버전 확인 (Render 환경 변수로 조절. 비어 있으면 막지 않음) ──
+// MIN_GAME_VERSION   : 이보다 오래된 게임은 계정 기능을 못 씀 (426 update_required)
+// LATEST_GAME_VERSION: 이보다 오래됐으면 "새 버전이 있습니다" 안내만
+// GAME_DOWNLOAD_URL  : 안내에 보여 줄 받는 곳 (선택)
+const VERSION_RE = /^\d+(\.\d+){0,3}$/;
+const cleanVersion = (v) => { const t = clean(v); return VERSION_RE.test(t) ? t : ''; };
+const MIN_GAME_VERSION = cleanVersion(process.env.MIN_GAME_VERSION);
+const LATEST_GAME_VERSION = cleanVersion(process.env.LATEST_GAME_VERSION);
+const GAME_DOWNLOAD_URL = clean(process.env.GAME_DOWNLOAD_URL);
+/** a < b 면 음수. "1.2" 와 "1.2.0" 은 같음. 형식이 틀린 값은 0.0 으로 봄 */
+function compareVersions(a, b) {
+  const pa = (VERSION_RE.test(a || '') ? a : '0').split('.').map(Number), pb = (VERSION_RE.test(b || '') ? b : '0').split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+  return 0;
+}
+function versionInfo(gameVersion) {
+  const v = VERSION_RE.test(gameVersion || '') ? gameVersion : null;
+  return {
+    yourVersion: v,
+    minVersion: MIN_GAME_VERSION || null,
+    latestVersion: LATEST_GAME_VERSION || null,
+    downloadUrl: GAME_DOWNLOAD_URL || null,
+    updateRequired: !!MIN_GAME_VERSION && compareVersions(v, MIN_GAME_VERSION) < 0,	// 버전을 안 보내는 옛 게임도 여기 걸림
+    updateAvailable: !!LATEST_GAME_VERSION && compareVersions(v, LATEST_GAME_VERSION) < 0,
+  };
+}
 
 // 키 '모양'만 알려 줌 (값은 절대 노출하지 않음): 어떤 종류의 키를 넣었는지 확인용
 function keyShape(k) {
@@ -474,6 +502,14 @@ function handle(req, res) {
   const url = (req.url || '').split('?')[0];
   if (!url.startsWith('/account/')) return false;
   (async () => {
+    const gameVersion = clean(req.headers['x-koko-game-version']);
+    // 버전 확인은 항상 답함 (게임이 시작할 때 물어봄)
+    if (req.method === 'GET' && url === '/account/version') return versionInfo(gameVersion);
+    const vi = versionInfo(gameVersion);
+    if (vi.updateRequired) {
+      stats.oldGameBlocked = (stats.oldGameBlocked || 0) + 1;
+      throw new ApiError(426, 'update_required', `게임 버전이 너무 오래되었습니다. 새 버전(${MIN_GAME_VERSION} 이상)을 받아 주세요.` + (GAME_DOWNLOAD_URL ? ` 받는 곳: ${GAME_DOWNLOAD_URL}` : ''));
+    }
     if (!configured()) throw new ApiError(503, 'not_configured', '계정 서버가 아직 설정되지 않았습니다.');
     const ip = clientIp(req);
     const auth = String(req.headers.authorization || '');
@@ -549,7 +585,7 @@ function info() {
   // 상태 확인용. 키 값은 절대 보여 주지 않음
   let host = null;
   try { host = SUPABASE_URL ? new URL(SUPABASE_URL).host : null; } catch { host = 'invalid url'; }
-  return { configured: configured(), supabaseHost: host, key: { shape: keyShape(SECRET_KEY), length: SECRET_KEY.length }, limits: LIMITS, ...stats };
+  return { configured: configured(), supabaseHost: host, key: { shape: keyShape(SECRET_KEY), length: SECRET_KEY.length }, limits: LIMITS, gameVersion: { min: MIN_GAME_VERSION || null, latest: LATEST_GAME_VERSION || null, downloadUrl: GAME_DOWNLOAD_URL || null }, ...stats };
 }
 
 module.exports = { handle, info, checkLoginId, checkName, toEmail, checkCharacterNick };

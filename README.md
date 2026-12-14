@@ -83,4 +83,5 @@
 - 캐릭터별 저장(인벤토리): `supabase_character_saves.sql` 도 실행. API: GET/PUT `/account/characters/<id>/save` (version 이 맞을 때만 덮어씀)
 - 캐릭터 이름 바꾸기: `supabase_character_rename.sql` 실행 필요 (자기 캐릭터의 name 칸만 update 허용). API: PATCH `/account/characters/<id>` {name}. 중복이면 409 name_taken
 - 시도 제한: 로그인/본인 확인 실패는 아이디당 10분에 5번(성공하면 초기화), 실패 전체는 IP 당 10분에 100번, 가입은 IP 당 10분에 10번, 복구 코드 실패는 아이디당 1시간에 10번. 현재 값은 `/status` 의 `account.limits`
+- 게임 버전 확인: Render 환경 변수 `MIN_GAME_VERSION`(이보다 오래된 게임은 426 update_required, 버전을 안 보내는 옛 게임 포함), `LATEST_GAME_VERSION`(새 버전 안내만), `GAME_DOWNLOAD_URL`(선택). 비워 두면 막지 않음. 게임은 `X-Koko-Game-Version` 헤더로 자기 버전(DefaultGame.ini ProjectVersion)을 보냄. GET `/account/version` 으로 확인
 - 상태 확인: `/status` 의 `account` (configured, 가입/로그인 수, 마지막 오류)

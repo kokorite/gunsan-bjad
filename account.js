@@ -16,6 +16,7 @@
 //   GET    /account/characters  (Authorization: Bearer 토큰) → {ok, characters}
 //   POST   /account/characters  {slot, name, modelId}       → {ok, character}
 //   DELETE /account/characters/<id>                         → {ok}
+//   PATCH  /account/characters/<id>   {name}                → {character}   (이름 바꾸기, supabase_character_rename.sql 필요)
 //   GET    /account/characters/<id>/save                    → {ok, save: {data, version, updatedAt} | null}
 //   PUT    /account/characters/<id>/save {data, baseVersion} → {ok, version, updatedAt}
 //          baseVersion = 불러온 version (처음이면 0). 그 사이 다른 곳에서 저장했으면 409 save_conflict
@@ -356,6 +357,24 @@ async function deleteCharacter(token, id) {
   return {};
 }
 
+async function renameCharacter(token, id, body) {
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(400, 'invalid', '캐릭터 ID 가 잘못되었습니다.');
+  const e = checkName(body.name);
+  if (e) throw new ApiError(400, 'invalid', e);
+  // 사용자 토큰으로 → RLS: 자기 캐릭터만, 열 권한: name 만
+  const r = await supa(`/rest/v1/characters?id=eq.${id}`, { method: 'PATCH', userToken: token, prefer: 'return=representation', body: { name: body.name } });
+  if (isExpired(r)) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
+  if (r.status >= 400) {
+    if (r.json && r.json.code === '23505') throw new ApiError(409, 'name_taken', '이미 사용 중인 캐릭터 이름입니다.');
+    if (r.json && r.json.code === '42501') throw new ApiError(503, 'rename_not_ready', '이름 바꾸기가 아직 준비되지 않았습니다. (서버 설정 필요)');
+    noteError('rename', r);
+    throw new ApiError(502, 'server', '캐릭터 이름을 바꾸지 못했습니다.');
+  }
+  if (!Array.isArray(r.json) || r.json.length === 0) throw new ApiError(404, 'not_found', '캐릭터를 찾을 수 없습니다.');
+  stats.renamed = (stats.renamed || 0) + 1;
+  return { character: charOf(r.json[0]) };
+}
+
 // ── 캐릭터별 저장 데이터 (character_saves) ──
 const checkCharId = (id) => { if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(400, 'invalid', '캐릭터 ID 가 잘못되었습니다.'); };
 const saveOf = (r) => ({ data: r.data, version: r.version, updatedAt: r.updated_at });
@@ -441,6 +460,7 @@ function handle(req, res) {
     if (req.method === 'POST' && url === '/account/delete') return deleteAccount(needToken(), await readBody(req), ip);
     const m = url.match(/^\/account\/characters\/([^/]+)$/);
     if (req.method === 'DELETE' && m) return deleteCharacter(needToken(), m[1]);
+    if (req.method === 'PATCH' && m) return renameCharacter(needToken(), m[1], await readBody(req));
     const ms = url.match(/^\/account\/characters\/([^/]+)\/save$/);
     if (req.method === 'GET' && ms) return getSave(needToken(), ms[1]);
     if (req.method === 'PUT' && ms) return putSave(needToken(), ms[1], await readBody(req, MAX_SAVE_BODY));

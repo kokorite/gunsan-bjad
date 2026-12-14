@@ -29,6 +29,7 @@
 // 실패: {ok:false, code, error:"한국어 안내"}   토큰 만료: 401 code "token_expired" (게임이 refresh 후 다시 시도)
 
 const crypto = require('crypto');
+const { clientIp } = require('./client_ip');
 
 // 붙여넣기 실수(앞뒤 공백, 따옴표, 줄바꿈)는 정리
 const clean = (v) => String(v || '').trim().replace(/^['"]|['"]$/g, '').trim();
@@ -464,16 +465,12 @@ function handle(req, res) {
   if (!url.startsWith('/account/')) return false;
   (async () => {
     if (!configured()) throw new ApiError(503, 'not_configured', '계정 서버가 아직 설정되지 않았습니다.');
-    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const ip = clientIp(req);
     const auth = String(req.headers.authorization || '');
     const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
     const needToken = () => { if (!token) throw new ApiError(401, 'no_token', '로그인이 필요합니다.'); return token; };
 
-    // 임시 점검용: 이 요청을 보낸 쪽의 IP 를 서버가 어떻게 보는지 (자기 정보만 돌려줌)
-    if (req.method === 'GET' && url === '/account/ip-check') {
-      const h = req.headers;
-      return { parsed: ip, xff: h['x-forwarded-for'] || null, xRealIp: h['x-real-ip'] || null, cfConnectingIp: h['cf-connecting-ip'] || null, trueClientIp: h['true-client-ip'] || null, remote: req.socket.remoteAddress || null };
-    }
+    if (req.method === 'GET' && url === '/account/ip-check') return { parsed: ip };	// 임시 점검용 (자기 IP 만)
     if (req.method === 'POST' && url === '/account/signup') return signup(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/login') return login(await readBody(req), ip);
     if (req.method === 'POST' && url === '/account/refresh') return refresh(await readBody(req));

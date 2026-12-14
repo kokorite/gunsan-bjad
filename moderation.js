@@ -1,3 +1,4 @@
+const { clientIp } = require('./client_ip');
 // 채팅 관리: 금칙어 가리기 + 도배 방지
 //
 // 금칙어
@@ -165,8 +166,7 @@ function checkNick(ws, t = Date.now()) {
 
 /** 새 연결에 필요한 상태 준비 */
 function initClient(ws, req) {
-  const fwd = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
-  ws.ip = fwd || req?.socket?.remoteAddress || 'unknown';
+  ws.ip = clientIp(req);	// Cloudflare 가 채운 실제 IP (X-Forwarded-For 위조 무시)
   ws.sent = []; ws.recent = []; ws.nickChanges = [];
 }
 

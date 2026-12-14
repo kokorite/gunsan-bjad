@@ -74,16 +74,31 @@ function checkName(name) {
 const toEmail = (loginId) => `${loginId.toLowerCase()}@${EMAIL_DOMAIN}`;
 const toLoginId = (email) => String(email || '').replace(new RegExp(`@${EMAIL_DOMAIN.replace('.', '\\.')}$`), '');
 
-// ── 로그인/가입 시도 제한 (IP 당 10분에 20번) ──
-const attempts = new Map();
-function rateLimited(ip) {
-  const now = Date.now();
-  const list = (attempts.get(ip) || []).filter((t) => now - t < 10 * 60 * 1000);
-  list.push(now);
-  attempts.set(ip, list);
-  if (attempts.size > 5000) attempts.clear();
-  return list.length > 20;
+// ── 시도 제한 ──
+// PC방·학교처럼 여럿이 같은 IP 를 써도 서로 막지 않도록 "실패"만 세고, 주로 아이디별로 제한
+// - 로그인/본인 확인 실패: 아이디당 10분에 5번 (성공하면 0으로)
+// - 실패 전체: IP 당 10분에 100번 (여러 아이디를 돌아가며 찍어 보는 것 방지)
+// - 가입: IP 당 10분에 10번 (계정 대량 생성 방지. 성공도 셈)
+const TEN_MIN = 10 * 60 * 1000;
+const LIMITS = { idFails: 5, ipFails: 100, ipSignups: 10 };
+function slidingWindow(ms) {
+  const m = new Map();
+  const live = (k) => { const now = Date.now(); const l = (m.get(k) || []).filter((t) => now - t < ms); if (l.length) m.set(k, l); else m.delete(k); return l; };
+  return {
+    count: (k) => live(k).length,
+    add: (k) => { if (m.size > 20000) m.clear(); m.set(k, [...live(k), Date.now()]); },
+    clear: (k) => m.delete(k),
+  };
 }
+const loginFails = slidingWindow(TEN_MIN);	// 키: 아이디(소문자)
+const ipFails = slidingWindow(TEN_MIN);	// 키: IP
+const ipSignups = slidingWindow(TEN_MIN);	// 키: IP
+function limited(message) { stats.rateLimited++; return new ApiError(429, 'rate_limited', message); }
+function checkFailLimits(ip, id) {
+  if (ipFails.count(ip) >= LIMITS.ipFails) throw limited('이 인터넷(IP)에서 실패한 시도가 너무 많습니다. 10분 뒤에 다시 해 주세요.');
+  if (id && loginFails.count(id) >= LIMITS.idFails) throw limited('이 아이디로 비밀번호를 너무 많이 틀렸습니다. 10분 뒤에 다시 해 주세요.');
+}
+function noteFail(ip, id) { ipFails.add(ip); if (id) loginFails.add(id); }
 
 // ── Supabase 호출 ──
 async function supa(path, { method = 'GET', body, userToken, prefer } = {}) {
@@ -125,7 +140,8 @@ function noteError(where, r) {
 async function signup(body, ip) {
   const e = checkLoginId(body.loginId) || checkPassword(body.password);
   if (e) throw new ApiError(400, 'invalid', e);
-  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  if (ipSignups.count(ip) >= LIMITS.ipSignups) throw limited('이 인터넷(IP)에서 가입 시도가 너무 많습니다. 10분 뒤에 다시 해 주세요.');
+  ipSignups.add(ip);
   const r = await supa('/auth/v1/signup', { method: 'POST', body: { email: toEmail(body.loginId), password: body.password } });
   if (r.status >= 400) {
     const code = r.json && (r.json.error_code || r.json.code);
@@ -148,15 +164,17 @@ async function signup(body, ip) {
 
 async function login(body, ip) {
   if (checkLoginId(body.loginId) || typeof body.password !== 'string' || !body.password) throw new ApiError(400, 'invalid', '아이디와 비밀번호를 입력하세요.');
-  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  const id = body.loginId.toLowerCase();
+  checkFailLimits(ip, id);
   const r = await supa('/auth/v1/token?grant_type=password', { method: 'POST', body: { email: toEmail(body.loginId), password: body.password } });
   if (r.status >= 400) {
-    if (r.status === 400) { stats.failedLogins++; throw new ApiError(401, 'bad_credentials', '아이디 또는 비밀번호가 맞지 않습니다.'); }
+    if (r.status === 400) { stats.failedLogins++; noteFail(ip, id); throw new ApiError(401, 'bad_credentials', '아이디 또는 비밀번호가 맞지 않습니다.'); }
     if (r.status === 429) throw new ApiError(429, 'rate_limited', '로그인 요청이 너무 많습니다. 잠시 후 다시 해 주세요.');
     noteError('login', r);
     throw new ApiError(502, 'server', '로그인에 실패했습니다. 잠시 후 다시 해 주세요.');
   }
   stats.logins++;
+  loginFails.clear(id);
   return { user: userOf(r.json.user), session: sessionOf(r.json) };
 }
 
@@ -182,12 +200,14 @@ async function reauth(token, password, ip) {
   const u = await supa('/auth/v1/user', { userToken: token });
   if (u.status === 401 || u.status === 403) throw new ApiError(401, 'token_expired', '로그인이 만료되었습니다.');
   if (u.status >= 400 || !u.json || !u.json.email) { noteError('reauth user', u); throw new ApiError(502, 'server', '계정 정보를 확인하지 못했습니다.'); }
-  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  const id = toLoginId(u.json.email).toLowerCase();
+  checkFailLimits(ip, id);
   const r = await supa('/auth/v1/token?grant_type=password', { method: 'POST', body: { email: u.json.email, password } });
-  if (r.status === 400) { stats.failedLogins++; throw new ApiError(401, 'bad_password', '현재 비밀번호가 맞지 않습니다.'); }
+  if (r.status === 400) { stats.failedLogins++; noteFail(ip, id); throw new ApiError(401, 'bad_password', '현재 비밀번호가 맞지 않습니다.'); }
   if (r.status === 429) throw new ApiError(429, 'rate_limited', '요청이 너무 많습니다. 잠시 후 다시 해 주세요.');
   if (r.status >= 400 || !r.json || !r.json.access_token) { noteError('reauth', r); throw new ApiError(502, 'server', '본인 확인에 실패했습니다. 잠시 후 다시 해 주세요.'); }
   if (r.json.user.id !== u.json.id) throw new ApiError(401, 'bad_password', '현재 비밀번호가 맞지 않습니다.');
+  loginFails.clear(id);
   return r.json;	// 새 세션 (access_token, refresh_token, user)
 }
 
@@ -244,7 +264,7 @@ async function recoverPassword(body, ip) {
   if (checkLoginId(id) || !normCode(body.code)) throw new ApiError(400, 'invalid', '아이디와 복구 코드를 입력하세요.');
   const e = checkPassword(body.newPassword);
   if (e) throw new ApiError(400, 'invalid', '새 ' + e);
-  if (rateLimited(ip)) { stats.rateLimited++; throw new ApiError(429, 'rate_limited', '시도가 너무 많습니다. 잠시 후 다시 해 주세요.'); }
+  checkFailLimits(ip, null);	// 아이디별은 아래 복구 전용 제한 (1시간에 10번)
   if (recoverLocked(id)) throw new ApiError(429, 'rate_limited', '이 아이디로 복구 시도가 너무 많습니다. 1시간 뒤에 다시 해 주세요.');
   const r = await supa(`/rest/v1/account_recovery?select=user_id,code_hash&login_id=eq.${encodeURIComponent(id)}`);
   if (r.status >= 400) {
@@ -255,6 +275,7 @@ async function recoverPassword(body, ip) {
   const row = Array.isArray(r.json) ? r.json[0] : null;
   if (!row || !codeMatches(body.code, row.code_hash)) {
     noteRecoverFail(id);
+    noteFail(ip, null);
     stats.recoverFailed = (stats.recoverFailed || 0) + 1;
     // 아이디가 없는지 코드가 틀렸는지는 알려 주지 않음
     throw new ApiError(401, 'bad_recovery', '아이디 또는 복구 코드가 맞지 않습니다.');
@@ -517,7 +538,7 @@ function info() {
   // 상태 확인용. 키 값은 절대 보여 주지 않음
   let host = null;
   try { host = SUPABASE_URL ? new URL(SUPABASE_URL).host : null; } catch { host = 'invalid url'; }
-  return { configured: configured(), supabaseHost: host, key: { shape: keyShape(SECRET_KEY), length: SECRET_KEY.length }, ...stats };
+  return { configured: configured(), supabaseHost: host, key: { shape: keyShape(SECRET_KEY), length: SECRET_KEY.length }, limits: LIMITS, ...stats };
 }
 
 module.exports = { handle, info, checkLoginId, checkName, toEmail, checkCharacterNick };
